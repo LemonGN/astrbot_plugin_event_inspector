@@ -1,0 +1,25 @@
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+
+# Credentials, local settings and captured events
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.sqlite*
+*.db
+*.db-*
+plugin_data/
+native_examples.json
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store

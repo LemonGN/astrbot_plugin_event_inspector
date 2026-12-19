@@ -1,0 +1,9 @@
+name: astrbot_plugin_event_inspector
+display_name: 事件追踪
+author: local
+version: "1.1.0"
+desc: 在 WebUI 按用户和群组检索消息，查看函数执行树、异步任务瀑布图、事件差异与逐轮上下文。
+views:
+  - name: inspector
+    target: plugin_page
+    title: 事件追踪
