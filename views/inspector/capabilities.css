@@ -1,0 +1,37 @@
+.cap-view .cap-row {
+  padding: 7px 0 3px;
+  border-bottom: 1px solid var(--border);
+}
+.cap-view .cap-row:last-child {
+  border-bottom: 0;
+}
+.cap-view .cap-step {
+  border-left: 2px solid var(--border);
+  padding-left: 10px;
+  margin: 0 0 0 4px;
+  min-height: 24px;
+}
+.cap-view .cap-step .agent-jump {
+  min-width: 76px;
+}
+.cap-view .cap-tag {
+  background: var(--quiet);
+  padding: 1px 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cap-view .cap-tag.removed {
+  color: var(--bad);
+}
+.cap-view .cap-id {
+  color: var(--purple);
+}
+.cap-view .cap-route {
+  font-weight: 600;
+}
+.cap-view .agent-card .object {
+  margin-block: 4px;
+}
+.cap-view .cap-step + :not(.cap-step) {
+  margin-top: 7px;
+}

@@ -1,5 +1,9 @@
+import { eventTracks } from "./agent.js";
+import { explorer } from "./objects.js";
+import { setupSettings } from "./settings.js";
+import { pointOf } from "./history.js";
 import { $, el, button, labels, stamp, duration, relations } from "./ui.js";
-import { showDetails, resetDetails, comparing } from "./details.js";
+import { showDetails, resetDetails, comparing, openTab, viewingDelegation } from "./details.js";
 import { eventSnapshot } from "./comparison.js";
 import { buildTree, intervals, lengthOf } from "./timeline.js";
 import { bindNavigation, gestures } from "./navigation.js";
@@ -21,17 +25,65 @@ let zoom = 1;
 const collapsed = new Set();
 const timeline = $("timeline");
 const comparison = { base: null, current: null, expanded: new Map() };
+const objects = explorer(
+  () => {
+    redrawTree();
+  },
+  (p, w) => {
+    jump(p.id, p.at);
+    navigation.locate(p);
+    openTab(w.id != null ? "关键对象" : "参数与返回值");
+    renderDetails();
+    $("panel").querySelector(".property.focused")?.scrollIntoView({ block: "nearest" });
+  },
+);
+comparison.objects = objects;
+comparison.alignLinks = () => drawLinks(nodes[nodeId]);
 const navigation = bindNavigation(
   timeline,
   (factor, x) => scale(zoom * factor, undefined, x),
   (point) => {
     const snapshot = eventSnapshot(current, point);
+    if (current.policy && point) {
+      snapshot.point = pointOf(current.spans[point.id], point.edge);
+      const sample = current.spans[point.id][point.edge === "start" ? "in" : "out"];
+      snapshot.value = sample && Object.values(sample.versions).some(Boolean);
+      if (snapshot.value) delete snapshot.reason;
+    }
     comparison.current = snapshot;
+    comparison.markAgent(null);
+    if (comparison.agent) {
+      comparison.agent.focus = null;
+      if (comparison.agent.follow) comparison.agent.page = null;
+    }
     $("pin").disabled = !snapshot.value;
     $("pin").title = snapshot.reason || "将 " + snapshot.label + " 设为基准";
     if (comparing(comparison)) renderDetails();
   },
 );
+
+function eventMark() {
+  const cursor = timeline.querySelector(".time-cursor");
+  cursor?.querySelector(".agent-pin")?.remove();
+  const selected = comparison.marker;
+  if (!cursor || !selected) return;
+  const pin = el("i", "agent-pin");
+  pin.style.left = (100 * selected.at) / Math.max(1, current.info.duration) + "%";
+  pin.dataset.tag = selected.label + " · +" + duration(selected.at);
+  cursor.append(pin);
+}
+comparison.markAgent = (marker) => {
+  comparison.marker = marker;
+  eventMark();
+};
+comparison.agentJump = (id, marker, tab) => {
+  jump(id, marker?.at);
+  navigation.locate(pointOf(current.spans[id], "start"));
+  comparison.markAgent(marker);
+  if (marker) comparison.agent.focus = marker.id;
+  if (tab) openTab(tab);
+  renderDetails();
+};
 
 function renderDetails() {
   showDetails(current, nodes[nodeId], jump, comparison);
@@ -46,6 +98,7 @@ function setBaseline(snapshot) {
 
 $("pin").onclick = () => {
   if (!comparison.current?.value) return;
+  objects.cursor();
   setBaseline(comparison.current);
   renderDetails();
 };
@@ -112,6 +165,8 @@ function renderList() {
         ...row.handlers,
         ...(row.plugins || []),
         ...(row.hooks || []),
+        ...(row.agentNames || []),
+        ...(row.resources || []),
       ].some((t) => t.toLowerCase().includes(needle))
     );
   });
@@ -131,6 +186,21 @@ function renderList() {
       el("span", "spacer"),
       el("span", "elapsed", duration(row.duration)),
     );
+    if (row.record)
+      top.insertBefore(
+        el(
+          "span",
+          "agent-chip",
+          {
+            worker: "子代理",
+            receipt: "追加回执",
+            delivery: "投递",
+            wakeup: "唤醒",
+            handoff: "交接",
+          }[row.record],
+        ),
+        top.children[1],
+      );
     const msg = el("strong", "", row.message || "（空消息）");
     const ids = el(
       "div",
@@ -185,7 +255,18 @@ function highlight() {
   }
 }
 
-function choose(key) {
+let destination;
+comparison.records = () => [...running, ...saved];
+comparison.openRecord = (key, span) => {
+  if (!comparison.records().some((r) => r.id === key)) return notify("关联记录已清理");
+  for (const k of filters) $(k).value = k === "sort" ? "time" : "";
+  pageSize = Math.max(pageSize, running.length + saved.length);
+  choose(key, span);
+  renderList();
+  $("events").querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+};
+function choose(key, span) {
+  destination = span;
   if (selected === key && current) return;
   if ($("trace").classList.contains("maximized")) $("maximize").click();
   selected = key;
@@ -213,6 +294,10 @@ async function loadDetail(key) {
       nodeId = 0;
       setBaseline(null);
       comparison.current = null;
+      comparison.agent = null;
+      comparison.capabilities = null;
+      comparison.showTracks = false;
+      comparison.marker = null;
       comparison.expanded.clear();
       $("pin").disabled = true;
       navigation.reset();
@@ -244,11 +329,36 @@ async function loadDetail(key) {
       $("meta").append(filter);
     }
     if (info.limited) $("meta").append(el("span", "error", "记录已截断"));
+    objects.load(doc, first);
+    $("functions-toggle").hidden = !info.monitoring || !!doc.policy;
+    $("layout").querySelector('[value="tasks"]').disabled = !(info.schema >= 3);
+    if (!(info.schema >= 3) && $("layout").value === "tasks") $("layout").value = "execution";
+    if (info.schema >= 3) {
+      $("meta").append(el("span", "", info.spanCount + " 个区间"));
+      if (
+        (doc.policy?.options.some((k) => ["plugins", "core", "builtin"].includes(k)) ??
+          info.mode === "full") &&
+        !info.monitoring
+      )
+        $("meta").append(el("span", "", "未启用内部函数监控"));
+      if (info.phase === "finishing") $("meta").append(el("span", "", "收尾中"));
+      if (info.probeErrors) $("meta").append(el("span", "error", "部分监控数据缺失"));
+    }
     $("helpers").disabled = !doc.spans.some((s) => s.helper);
-    $("legend").classList.toggle("legacy", info.schema !== 2);
+    $("legend").classList.toggle("legacy", !(info.schema >= 2));
     $("hint").textContent =
-      info.schema === 2 ? "折叠后显示子树执行并集" : "旧记录 · 执行区间按耗时推算";
+      info.schema >= 3
+        ? "折叠后显示同任务执行并集"
+        : info.schema === 2
+          ? "旧记录 · 任务独立分组"
+          : "旧记录 · 执行区间按耗时推算";
+    if (first && destination != null) openTab("子代理");
     redrawTree();
+    if (first && destination != null) {
+      const target = destination;
+      destination = null;
+      if (doc.spans[target]) comparison.agentJump(target);
+    }
   } catch (e) {
     if (token === loading) {
       $("empty-title").textContent = "读取失败";
@@ -265,7 +375,15 @@ let nodeId = 0,
 
 function redrawTree(target = nodeId, reveal = false) {
   if (!current) return;
-  nodes = buildTree(current, $("helpers").checked, $("layout").value === "logical");
+  const layout = $("layout").value;
+  nodes = buildTree(
+    current,
+    $("helpers").checked,
+    layout === "logical",
+    $("functions").checked,
+    layout === "tasks",
+    objects.visible(),
+  );
   const selected = nodes[target].owner;
   if (reveal) {
     for (let n = selected.parent; n; n = n.parent) collapsed.delete(n.span.id);
@@ -277,10 +395,19 @@ function redrawTree(target = nodeId, reveal = false) {
 }
 
 function jump(id, at) {
-  if (nodes[id].hidden) $("helpers").checked = true;
+  if (current.policy && nodes[id].hidden) {
+    $("level").value = "all";
+    $("changed").checked = false;
+    $("errors").checked = false;
+  }
+  if (nodes[id].hidden) {
+    if (nodes[id].span.internal) $("functions").checked = true;
+    if (nodes[id].span.helper) $("helpers").checked = true;
+  }
   if ($("trace").classList.contains("maximized")) $("maximize").click();
   redrawTree(id, true);
   const row = nodes[id].row;
+  if (!row) return;
   const viewport = timeline.clientWidth - row.querySelector(".names").offsetWidth;
   timeline.scrollTop = row.offsetTop - (timeline.clientHeight - row.offsetHeight) / 2;
   const track = row.querySelector(".track");
@@ -292,6 +419,15 @@ function jump(id, at) {
 
 function pick(id, pause) {
   nodeId = id;
+  if (comparison.agent && current.agent) {
+    const runner = current.agent.runners.find(
+      (r) => r.span === id || r.steps.some((s) => s.span === id),
+    );
+    if (runner) {
+      comparison.agent.key = String(runner.span);
+      comparison.agent.step = runner.span === id ? null : id;
+    }
+  }
   for (const row of timeline.querySelectorAll(".row"))
     row.classList.toggle("picked", +row.dataset.id === id);
   resetDetails(pause, comparison);
@@ -392,11 +528,12 @@ function draw() {
   ticks.title = gestures;
   ruler.append(col, ticks);
   chart.append(ruler);
+  objects.tracks(chart, total);
   const numbers = new Map();
   const counts = new Map();
   for (const node of nodes) {
     node.row = null;
-    if (node.hidden) continue;
+    if (node.hidden && !(current.info.schema >= 3)) continue;
     const s = node.span;
     const number = (counts.get(s.name) || 0) + 1;
     numbers.set(s.id, number);
@@ -443,8 +580,12 @@ function draw() {
       toggle.setAttribute("aria-expanded", String(!closed));
       name.append(toggle);
     } else name.append(el("span", "leaf"));
-    if (node.taskRoot) {
-      const task = el("span", "task", "T" + s.task);
+    if (s.kind === "callback") {
+      name.append(el("span", "task", "↪ CB" + s.callback));
+    } else if (s.kind === "slice") {
+      name.append(el("span", "task", s.task ? "切片 T" + s.task : "切片"));
+    } else if (node.taskRoot) {
+      const task = el("span", "task", (s.creator ? "↳ T" : "T") + s.task);
       task.title = "Task #" + s.task;
       name.append(task);
     }
@@ -459,6 +600,7 @@ function draw() {
     label.title = [
       title,
       s.task ? "Task #" + s.task : null,
+      s.file ? s.file + ":" + s.line : null,
       s.plugin,
       s.hook,
       s.route,
@@ -470,6 +612,10 @@ function draw() {
       .filter(Boolean)
       .join(" · ");
     name.append(label);
+    objects.decorate(row, name, s);
+    if (s.relation === "unresolved") name.append(el("span", "tag", "来源未确定"));
+    if (closed && node.descendants)
+      name.append(el("span", "tag", "↳ " + node.descendants + " 个任务"));
     if (s.empty || s.hook || s.yieldIndex != null) {
       const tag = el("span", "tag", s.empty ? "空" : s.hook ? "Hook" : "Y" + s.yieldIndex);
       tag.title = label.title;
@@ -512,6 +658,22 @@ function draw() {
         (s.start + end) / (2 * total),
       );
     track.append(bar);
+    if (s.id === 0 && current.info.schema >= 3) {
+      bar.classList.add("trace-range");
+      for (const [key, title] of [
+        ["queued", "入队"],
+        ["dequeued", "出队"],
+        ["dispatchEnd", "派发结束"],
+        ["dispatched", "Pipeline 开始"],
+        ["pipelineEnd", "Pipeline 结束"],
+      ]) {
+        if (s[key] == null) continue;
+        const mark = el("i", "trace-mark");
+        mark.style.left = (100 * s[key]) / total + "%";
+        mark.title = title + " · +" + duration(s[key]);
+        bar.append(mark);
+      }
+    }
     row.append(name, track);
     chart.append(row);
     if (!closed)
@@ -524,9 +686,11 @@ function draw() {
   chart.append(el("div", "time-cursor"));
   chart.onpointerleave = () => drawLinks(nodes[nodeId]);
   timeline.replaceChildren(chart);
+  if (comparison.showTracks && current.agent) eventTracks(current, comparison, true);
   sizeAxis(chart, base);
   timeline.scrollTo(...scroll);
   navigation.update(chart, boundaries, total);
+  eventMark();
   drawTicks();
   drawLinks(nodes[nodeId]);
 }
@@ -541,6 +705,7 @@ function sizeAxis(chart, base) {
 function drawTicks() {
   const ticks = timeline.querySelector(".ticks");
   if (!current || !ticks || !ticks.clientWidth) return;
+  ticks.closest(".chart").style.setProperty("--watch-scroll", timeline.scrollLeft + "px");
   const width = ticks.clientWidth;
   const total = Math.max(1, current.info.duration);
   const divisions = Math.min(total, Math.max(1, Math.floor(width / 100)));
@@ -591,6 +756,7 @@ function sync(result) {
   saved = result.events ?? saved;
   running = result.running;
   $("mode").value = mode;
+  settings.sync(result);
   $("status").textContent = active
     ? "追踪中"
     : running.length
@@ -600,8 +766,17 @@ function sync(result) {
   $("capture").textContent = active ? "停止追踪" : "开始追踪";
   $("capture").classList.toggle("stop", active);
   $("capture").disabled = $("clear").disabled = false;
-  notify(result.skipped ? "有 " + result.skipped + " 条事件因容量或存储错误未能保存。" : "");
+  notify(
+    [
+      result.skipped ? "有 " + result.skipped + " 条事件因容量或存储错误未能保存。" : "",
+      result.monitorWarning ? result.monitorWarning + "，已保留业务入口追踪。" : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
   if (needsRender || (selected && !current && !requesting)) renderList();
+  if (needsRender && current && current.info.state !== "running" && viewingDelegation())
+    renderDetails();
 }
 
 async function refresh(action, body) {
@@ -629,8 +804,43 @@ async function refresh(action, body) {
   }
 }
 
-$("capture").onclick = () => refresh("capture", { enabled: !active, mode: $("mode").value });
-$("mode").onchange = () => refresh("capture", { enabled: !!active, mode: $("mode").value });
+const settings = setupSettings((start, mode, config) =>
+  refresh("capture", { enabled: start || !!active, mode, config }),
+);
+$("capture").onclick = () =>
+  active ? refresh("capture", { enabled: false, mode }) : settings.open(true, $("mode").value);
+$("configure").onclick = () => settings.open(false, mode);
+$("mode").onchange = () => {
+  const next = $("mode").value;
+  $("mode").value = mode;
+  settings.open(false, next);
+};
+for (const id of ["level", "changed", "errors"]) $(id).onchange = () => redrawTree();
+function findCall(dir) {
+  const q = $("find").value.trim().toLowerCase();
+  const results = q
+    ? current.spans.filter((s) =>
+        [s.name, s.plugin, s.hook, s.file].some((v) => v?.toLowerCase().includes(q)),
+      )
+    : [];
+  $("hits").textContent = q ? results.length + " 处" : "";
+  if (!dir || !results.length) return;
+  const item =
+    dir > 0
+      ? (results.find((s) => s.id > nodeId) ?? results[0])
+      : (results.findLast((s) => s.id < nodeId) ?? results.at(-1));
+  jump(item.id, item.start);
+  navigation.locate(pointOf(item, "start"));
+}
+$("find").oninput = () => findCall(0);
+$("find").onkeydown = (e) => {
+  if (e.key === "Enter") {
+    findCall(e.shiftKey ? -1 : 1);
+    $("find").focus();
+  }
+};
+$("prev-call").onclick = () => findCall(-1);
+$("next-call").onclick = () => findCall(1);
 $("clear").onclick = () => $("confirm").showModal();
 $("confirm").onclose = () => {
   if ($("confirm").returnValue === "clear") refresh("clear", { confirm: true });
@@ -651,10 +861,13 @@ $("layout").onchange = () => {
   collapsed.clear();
   redrawTree();
 };
-$("helpers").onchange = () => redrawTree();
+$("helpers").onchange = $("functions").onchange = () => redrawTree();
 $("expand").onclick = () => {
   collapsed.clear();
-  draw();
+  if (current?.policy && $("level").value === "all") {
+    $("helpers").checked = true;
+    redrawTree();
+  } else draw();
 };
 $("collapse").onclick = () => {
   for (const node of nodes) {

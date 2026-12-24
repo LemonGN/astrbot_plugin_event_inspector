@@ -714,6 +714,15 @@ button.relation-link {
 .row[data-kind="tool"] {
   --color: #29a768;
 }
+.row[data-kind="slice"] {
+  --color: #5a778e;
+}
+.row[data-kind="callback"] {
+  --color: #b06523;
+}
+.row[data-kind="function"] {
+  --color: #477caa;
+}
 .row:is([data-state="error"], [data-state="rejected"]) {
   --color: var(--bad);
   color: var(--bad);
@@ -1003,13 +1012,13 @@ button.relation-link {
 .compare-branch[open] > summary .compare-cell b::before {
   content: "▾ ";
 }
-#panel [data-change="new"] {
+#panel :not(.property)[data-change="new"] {
   background: color-mix(in srgb, #27c67b 18%, var(--paper));
 }
-#panel [data-change="edited"] {
+#panel :not(.property)[data-change="edited"] {
   background: color-mix(in srgb, #ffcc24 24%, var(--paper));
 }
-#panel [data-change="removed"] {
+#panel :not(.property)[data-change="removed"] {
   background: color-mix(in srgb, #ef5057 17%, var(--paper));
 }
 .diff span,
@@ -1207,4 +1216,15 @@ form {
   #hint {
     display: none;
   }
+}
+
+.trace-range {
+  background: color-mix(in srgb, var(--color) 18%, transparent);
+}
+.trace-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--color);
 }

@@ -1,5 +1,8 @@
 """Exercise the WebUI with a local fixture and real Chromium mouse input."""
 
+import json
+import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -232,10 +235,286 @@ def check_comparison(page):
     expect(baseline).to_be_hidden()
 
 
+def check_execution_tree(page, path):
+    docs = json.loads(Path(path).read_text())
+    fixture = next(d for d in docs if d["info"]["message"] == "/tasks")
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route(
+        "https://test.invalid/*",
+        lambda route: route.fulfill(
+            path=VIEW / Path(urlsplit(route.request.url).path).name
+        ),
+    )
+    page.add_init_script(
+        "const fixture = "
+        + json.dumps(fixture)
+        + """;
+        window.AstrBotPluginView = {
+          ready: async () => {},
+          apiGet: async path => path === "state" ?
+            {enabled:false,mode:"full",running:[],events:[fixture.info]} : fixture
+        };"""
+    )
+    page.goto("https://test.invalid/index.html")
+    if "policy" in fixture:
+        expect(page.locator("#level")).to_have_value("key")
+        page.locator("#level").select_option("business")
+    expect(page.locator(".row[data-kind=slice]")).to_have_count(2)
+    expect(page.locator(".row[data-kind=pipeline] .segment.pause")).to_have_count(0)
+    expect(page.locator(".trace-mark")).to_have_count(5)
+    expect(page.locator(".row[data-kind=callback]")).to_have_count(4)
+    expect(page.locator(".label", has_text=".recurse")).to_have_count(0)
+    if "policy" in fixture:
+        page.locator("#level").select_option("all")
+    else:
+        page.locator("#functions").check()
+    expect(page.locator(".label", has_text=".recurse")).to_have_count(4)
+    page.locator("#helpers").check()
+    expect(page.locator(".row")).to_have_count(len(fixture["spans"]))
+    child = page.locator(".row").filter(has_text="Probe.tasks.<locals>.child")
+    expect(child.locator(".task")).to_have_count(1)
+    child.locator(".elapsed").click()
+    page.locator("#tabs button").first.click()
+    expect(page.locator("#panel")).to_contain_text("异步等待")
+    page.locator("#layout").select_option("tasks")
+    expect(page.locator(".row.picked .guide")).to_have_text(re.compile("^[├└]$"))
+    if "policy" in fixture:
+        page.locator("#level").select_option("business")
+    else:
+        page.locator("#functions").uncheck()
+    expect(page.locator(".label", has_text=".recurse")).to_have_count(0)
+    assert not errors, errors
+
+
+def check_objects(page, path):
+    fixture = next(
+        d
+        for d in json.loads(Path(path).read_text())
+        if d["info"]["message"] == "/twice"
+    )
+    if "policy" not in fixture:
+        return
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route(
+        "https://test.invalid/*",
+        lambda route: route.fulfill(
+            path=VIEW / Path(urlsplit(route.request.url).path).name
+        ),
+    )
+    page.add_init_script(
+        "const fixture="
+        + json.dumps(fixture)
+        + """;
+       const state={mode:"full",enabled:false,config:fixture.policy,
+       presets:{basic:[],full:fixture.policy.options}, running:[],events:[fixture.info]};
+       window.AstrBotPluginView={
+       ready:async()=>{},apiGet:async path=>path==="state"?state:fixture,
+       apiPost:async(path,body)=>{window.submitted=body;return state}
+       };"""
+    )
+    page.goto("https://test.invalid/index.html")
+    loc = page.locator
+    expect(loc("#level")).to_have_value("key")
+    loc("#capture").click()
+    loc("#preset").select_option("basic")
+    expect(loc("#choices input:checked")).to_have_count(0)
+    loc("[name=event]").check()
+    loc("#once").check()
+    loc("#scope-user").fill("sample-id")
+    loc("#locals").fill("Probe.twice:n")
+    loc("#apply").click()
+    page.wait_for_function("window.submitted !== undefined")
+    cfg = page.evaluate("window.submitted.config")
+    assert (
+        cfg["once"]
+        and cfg["user"] == "sample-id"
+        and cfg["options"] == ["event"]
+        and cfg["locals"] == ["Probe.twice:n"]
+    )
+    loc(".row").filter(has_text="Probe.twice").first.locator(".bar").click()
+    loc("#pin").click()
+    loc("[aria-label=对比方式]").select_option("span")
+    field = loc(".property").filter(has=loc(".key", has_text=re.compile("^n$")))
+    expect(field).to_have_attribute("data-change", "added")
+    field.locator(".add-watch").first.click()
+    expect(loc(".watch-row")).to_contain_text("_extras.n")
+    expect(loc(".sample")).to_have_count(3)
+    loc("#changed").check()
+    expect(loc(".row").filter(has_text="Probe.twice")).to_have_attribute(
+        "data-delta", "changed"
+    )
+    changed = loc(".row[data-delta=changed]").count()
+    loc(".sample", has_text="1").first.click()
+    expect(loc(".row.picked")).to_contain_text("AstrMessageEvent.set_extra")
+    expect(loc(".sources")).to_contain_text("出口")
+    loc("#pin").click()
+    loc(".sample", has_text="2").last.click()
+    expect(field).to_have_attribute("data-change", "edited")
+    expect(field).to_contain_text("←")
+    assert loc(".row[data-delta=changed]").count() == changed
+    loc("#tabs button", has_text="对象历史").click()
+    expect(loc(".observation")).to_have_count(3)
+    loc(".observation button").nth(1).click()
+    expect(loc(".row.picked")).to_contain_text("AstrMessageEvent.set_extra")
+    x = loc(".watch-label").bounding_box()["x"]
+    loc(".watch-row .track").hover()
+    page.mouse.wheel(0, -270)
+    expect(loc("#fit")).not_to_have_text("100%")
+    page.wait_for_timeout(90)
+    assert abs(loc(".watch-label").bounding_box()["x"] - x) < 2
+    loc("#watch-count").click()
+    expect(loc(".watch-row")).to_have_count(0)
+    loc("#find").fill("Probe.twice")
+    loc("#next-call").click()
+    expect(loc(".row.picked")).to_contain_text("Probe.twice")
+    assert not errors, errors
+
+
+def check_agent(page, path):
+    docs = json.loads(Path(path).read_text())
+    fixture = next(d for d in docs if d["info"]["message"] == "/byyield")
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route(
+        "https://test.invalid/*",
+        lambda route: route.fulfill(
+            path=VIEW / Path(urlsplit(route.request.url).path).name
+        ),
+    )
+    page.add_init_script(
+        "const fixture="
+        + json.dumps(fixture)
+        + """;
+        window.AstrBotPluginView={ready:async()=>{},apiGet:async path=>path==="state"?
+          {enabled:false,mode:"full",running:[],events:[fixture.info],config:fixture.policy,presets:{full:fixture.policy.options}}:fixture};
+    """
+    )
+    page.goto("https://test.invalid/index.html")
+    loc = page.locator
+    loc("#tabs button", has_text="Agent").click()
+    expect(loc("#panel")).to_contain_text("get_weather")
+    expect(loc("#panel")).not_to_contain_text("NaN")
+    loc(".agent-jump", has_text="后续请求").click()
+    expect(loc("#node")).to_contain_text("_recorded_responses")
+    expect(loc(".agent-view button", has_text="Step 2")).to_have_attribute(
+        "aria-pressed", "true"
+    )
+    loc(".agent-view button", has_text="比较 Messages").click()
+    expect(loc("#tabs .selected")).to_have_text("Messages")
+    expect(loc(".message.new")).to_have_count(1)
+    loc("#tabs button", has_text="事件流").click()
+    expect(loc(".agent-lanes .watch-row")).to_have_count(2)
+    page.set_viewport_size({"width": 1340, "height": 840})
+    page.wait_for_timeout(100)
+    expect(loc(".agent-lanes .watch-row")).to_have_count(2)
+    loc(".agent-record .agent-event.R").first.click()
+    expect(loc(".agent-pin")).to_have_count(1)
+    expect(loc("#node")).to_contain_text("AgentEventStream.emit")
+    expect(loc(".agent-record.focused")).to_contain_text("R#1")
+    loc(".agent-record.focused summary").first.click()
+    loc(".agent-record.focused button", has_text="确认").click()
+    expect(loc("#node")).to_contain_text("AgentEventStream.run")
+    loc(".agent-record .agent-event.E", has_text="发布为").first.click()
+    expect(loc("#node")).to_contain_text("AgentTurn.emit")
+    loc(".agent-view button", has_text="跟随蓝线").click()
+    expect(loc(".agent-pin")).to_have_count(0)
+    expect(loc(".agent-view")).to_contain_text("待确认 1")
+    expect(loc(".agent-view")).to_contain_text("已确认 0")
+    expect(loc(".agent-record")).to_have_count(3)
+    loc(".agent-filter.R").click()
+    expect(loc(".agent-record")).to_have_count(1)
+    loc("#tabs button", has_text="Agent").click()
+    expect(loc(".agent-lanes")).to_have_count(0)
+    expect(loc("#panel")).not_to_contain_text("NaN")
+    assert not errors, errors
+
+
+def check_capabilities(page, path):
+    docs = json.loads(Path(path + ".features").read_text())
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route(
+        "https://test.invalid/*",
+        lambda route: route.fulfill(
+            path=VIEW / Path(urlsplit(route.request.url).path).name
+        ),
+    )
+    page.add_init_script(
+        "const fixtures="
+        + json.dumps(docs)
+        + """;
+        const config=fixtures[0].policy;
+        window.AstrBotPluginView={ready:async()=>{},apiGet:async path=>path==="state"?
+          {enabled:false,mode:"full",running:[],events:fixtures.map(f=>f.info),config,presets:{full:config.options}}:
+          fixtures.find(d=>d.info.id===path.split("/").pop())};
+    """
+    )
+    page.goto("https://test.invalid/index.html")
+    loc = page.locator
+    panel = loc("#panel")
+    loc("#search").fill("north zone")
+    expect(loc("#matches")).not_to_have_text("0 条记录")
+    loc("#search").fill("/capabilities")
+    loc(".event-card", has_text="群 251").click()
+    loc("#tabs button", has_text="子代理").click()
+    expect(panel).to_contain_text("等待超时")
+    loc(".cap-route", has_text="weather").click()
+    expect(loc("#node")).to_contain_text("SubAgentService._execute")
+    expect(panel).to_contain_text("获得名额")
+    expect(panel).to_contain_text("人格筛选后的目录")
+    loc("#tabs button", has_text="Skill").click()
+    expect(panel).to_contain_text("含完整目录")
+    expect(panel).to_contain_text("按范围读取")
+    expect(panel).to_contain_text("拒绝读取")
+    loc("select[aria-label='Skill 资源']").select_option("plugin/probe/skills/weather")
+    expect(panel).to_contain_text("此处移除")
+    expect(panel).not_to_contain_text("按范围读取")
+    loc("#tabs button", has_text="MCP").click()
+    expect(panel).to_contain_text("isError")
+    expect(panel).to_contain_text("尝试 3")
+    loc("select[aria-label='MCP 服务']").select_option("north zone")
+    expect(loc("#panel .agent-grid")).not_to_contain_text("south_zone")
+    loc(".cap-step button", has_text="重连").click()
+    expect(loc("#node")).to_contain_text("MCPClient._reconnect")
+    loc(".agent-jump", has_text="工具链").click()
+    expect(loc("#tabs .selected")).to_have_text("Agent")
+    loc(".agent-jump", has_text="MCP 详情").first.click()
+    expect(loc("#tabs .selected")).to_have_text("MCP")
+    loc("#tabs button", has_text="子代理").click()
+    loc(".cap-route", has_text="结果投递").click()
+    expect(panel).to_contain_text("生成唤醒事件")
+    loc(".cap-route", has_text="唤醒消息").click()
+    expect(loc("#tabs .selected")).to_have_text("子代理")
+    expect(loc("#panel .agent-chip", has_text="唤醒消息")).to_have_count(1)
+    loc(".cap-route", has_text="来源").click()
+    expect(loc("#node")).to_contain_text("AgentResultDelivery._notify")
+    expect(panel).not_to_contain_text("NaN")
+    loc(".event-card", has_text="群 252").filter(has_text="子代理结果投递").click()
+    loc("#tabs button", has_text="子代理").click()
+    expect(panel).to_contain_text("已接受")
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         check(browser.new_page(viewport={"width": 1280, "height": 800}))
         check_comparison(browser.new_page(viewport={"width": 1280, "height": 800}))
+        if path := os.environ.get("INSPECTOR_TEST_DOCS"):
+            check_execution_tree(
+                browser.new_page(viewport={"width": 1440, "height": 900}), path
+            )
+        if path:
+            check_objects(
+                browser.new_page(viewport={"width": 1440, "height": 900}), path
+            )
+        if path and Path(path + ".agents").exists():
+            check_agent(browser.new_page(viewport={"width": 1440, "height": 900}), path)
+        if path and Path(path + ".features").exists():
+            check_capabilities(
+                browser.new_page(viewport={"width": 1440, "height": 900}), path
+            )
         browser.close()
     print("Timeline navigation and snapshot comparison passed.")

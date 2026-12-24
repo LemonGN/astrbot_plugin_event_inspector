@@ -1,0 +1,219 @@
+.agent-view {
+  --purple: #7846bb;
+  --brown: #925127;
+}
+:root[data-theme="dark"] .agent-view {
+  --purple: #ccadff;
+  --brown: #e4ad82;
+}
+.agent-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 9px;
+  margin-bottom: 6px;
+}
+.agent-line:empty {
+  display: none;
+}
+.agent-view button,
+.agent-view select {
+  font-size: 12px;
+  padding: 3px 8px;
+  max-width: 100%;
+}
+.agent-line select {
+  font-weight: 600;
+}
+.agent-line button[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--blue);
+  border-color: var(--blue);
+}
+.agent-view .agent-jump {
+  padding: 0 1px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+}
+.agent-jump::after {
+  content: " ↗";
+  font-size: 10px;
+}
+.agent-chip,
+.agent-view .agent-event {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+  background: var(--quiet);
+  padding: 1px 7px;
+  border-radius: 5px;
+}
+.agent-chip:is(.completed, .ack, .accepted) {
+  color: var(--ok);
+}
+.agent-chip:is(.cancel, .cancelled, .rejected, .error, .failed, .declined) {
+  color: var(--bad);
+}
+.agent-change,
+.agent-chip:is(.pending, .queued) {
+  color: var(--orange);
+}
+.agent-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 370px), 1fr));
+}
+.agent-grid > * {
+  min-width: 0;
+}
+.agent-card {
+  border: 1px solid var(--border);
+  background: var(--paper);
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 8px;
+}
+.agent-card strong {
+  font-size: 13px;
+}
+.agent-more {
+  margin: 4px 0 7px;
+}
+.agent-more > summary {
+  color: var(--dim);
+  cursor: pointer;
+}
+.agent-more[open] > summary {
+  color: var(--blue);
+  margin-bottom: 6px;
+}
+.agent-more[open] {
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+}
+.agent-view .R {
+  --lane: var(--purple);
+}
+.agent-view .D {
+  --lane: var(--brown);
+}
+.agent-view .E {
+  --lane: var(--blue);
+}
+.agent-view .agent-event,
+.agent-view .agent-filter:not(.all) {
+  color: var(--lane);
+  border: 1px solid color-mix(in srgb, var(--lane) 32%, transparent);
+  background: color-mix(in srgb, var(--lane) 6%, var(--paper));
+}
+.agent-view .agent-filter:not(.all)[aria-pressed="true"],
+.agent-view .agent-event:hover {
+  color: var(--lane);
+  border-color: var(--lane);
+  background: color-mix(in srgb, var(--lane) 14%, var(--paper));
+}
+.agent-view .agent-event {
+  font-family: var(--mono);
+  min-width: 50px;
+}
+.agent-record {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: start;
+  gap: 0 8px;
+  border-top: 1px solid var(--border);
+  padding: 5px 6px;
+}
+.agent-record.focused {
+  background: var(--selected);
+}
+.agent-record > .agent-line,
+.agent-record > .agent-more {
+  margin: 0;
+}
+.agent-record > .agent-more[open] {
+  grid-column: 1/-1;
+  margin-top: 5px;
+}
+.agent-type {
+  min-width: 140px;
+}
+.agent-pin {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 2px dotted var(--orange);
+  pointer-events: none;
+}
+.agent-pin::after {
+  content: attr(data-tag);
+  position: sticky;
+  display: inline-block;
+  top: 34px;
+  background: var(--paper);
+  color: var(--orange);
+  font: 11px var(--mono);
+  padding: 2px;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .agent-record {
+    grid-template-columns: 1fr;
+  }
+}
+
+.agent-view .muted {
+  padding: 0;
+}
+
+.agent-lanes .watch-row {
+  height: 25px;
+  --lane: var(--blue);
+}
+.agent-lanes .watch-row.R {
+  --lane: #8659ce;
+}
+.agent-lanes .watch-row.D {
+  --lane: var(--orange);
+}
+.agent-lanes .names {
+  height: 24px;
+  gap: 8px;
+  font: 12px var(--mono);
+  color: var(--lane);
+}
+.agent-lanes .track {
+  height: 24px;
+  min-height: 0;
+}
+.agent-marks {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 calc(100% - var(--until)) 0 0);
+}
+.agent-marks button {
+  position: absolute;
+  top: 4px;
+  height: 16px;
+  width: 4px;
+  min-width: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 1px;
+  border-left: 3px solid var(--lane);
+  background: color-mix(in srgb, var(--lane) 18%, transparent);
+  color: var(--lane);
+  font: 10px var(--mono);
+  overflow: hidden;
+}
+.agent-marks button:is(:hover, :focus-visible, .selected) {
+  min-width: 38px;
+  z-index: 2;
+  background: var(--lane);
+  color: var(--paper);
+}
+.agent-line .muted {
+  text-align: left;
+}

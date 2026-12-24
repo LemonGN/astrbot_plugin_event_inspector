@@ -45,6 +45,9 @@ export function stamp(epoch) {
 export const kinds = {
   event: "消息事件",
   bus: "分发",
+  slice: "时间切片",
+  callback: "完成回调",
+  function: "Python 函数",
   pipeline: "管道",
   stage: "阶段",
   handler: "插件处理器",
@@ -58,4 +61,13 @@ export const kinds = {
   send: "平台发送",
 };
 
-export const relations = { task: "任务", output: "输出", request: "请求" };
+export const relations = {
+  task: "创建任务",
+  resume: "跨任务恢复",
+  dispatch: "队列分发",
+  register: "注册回调",
+  complete: "完成触发",
+  wake: "通知与恢复",
+  output: "输出",
+  request: "请求",
+};

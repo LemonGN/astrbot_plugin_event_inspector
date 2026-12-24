@@ -183,3 +183,99 @@ for (let trial = 0; trial < 250; trial++) {
   }
 }
 console.log("Timing assertions, 500 randomized hidden-helper and folding checks passed.");
+
+// V3: causal nesting cannot fill the waiting gap of the spawning task.
+const causal = {
+  info: { schema: 3, duration: 90 },
+  spans: [
+    span(0, null, 0, 90, [], { task: null }),
+    span(
+      1,
+      0,
+      0,
+      60,
+      [
+        [0, 10],
+        [40, 60],
+      ],
+      { taskRoot: true, waits: [[10, 40]] },
+    ),
+    span(2, 1, 10, 80, [[10, 80]], { task: 2, taskRoot: true, creator: 1, internal: true }),
+    span(3, 1, 80, 90, [[80, 90]], { task: undefined, callback: 1, kind: "callback" }),
+    span(4, 3, 82, 84, [[82, 84]], { task: undefined, callback: 1, internal: true }),
+  ],
+  links: [
+    { source: 1, target: 2, kind: "task" },
+    { source: 2, target: 3, kind: "complete" },
+  ],
+};
+for (const internal of [false, true]) {
+  for (const grouped of [false, true]) {
+    const tree = buildTree(causal, false, false, internal, grouped);
+    assert.deepEqual(folded(tree[0]), []);
+    assert.deepEqual(folded(tree[1]), [
+      [0, 10],
+      [40, 60],
+    ]);
+    assert.equal(tree[1].costs.calls, 0);
+    assert.deepEqual(intervals(tree[1], false).child, []);
+    assert.deepEqual(intervals(tree[1], false).wait, [[10, 40]]);
+    assert.equal(tree[2].hidden, !internal);
+    assert.equal(tree[3].parent.span.id, grouped ? 0 : 1);
+    if (internal) {
+      assert.equal(tree[2].parent.span.id, grouped ? 0 : 1);
+      assert.equal(tree[2].taskRoot.id, 2);
+    }
+  }
+}
+console.log("Causal task nesting and callback isolation passed.");
+
+// The body of a "with" runs while its context manager is suspended.
+// Hiding that manager must not turn the entire pipeline into a yield.
+const manager = {
+  info: { schema: 3, duration: 100 },
+  spans: [
+    span(0, null, 0, 100, [], { task: null }),
+    span(
+      1,
+      0,
+      0,
+      100,
+      [
+        [0, 5],
+        [10, 90],
+        [95, 100],
+      ],
+      { taskRoot: true },
+    ),
+    span(
+      2,
+      1,
+      5,
+      95,
+      [
+        [5, 10],
+        [90, 95],
+      ],
+      {
+        internal: true,
+        pauses: [{ start: 10, end: 90 }],
+      },
+    ),
+  ],
+};
+for (const internal of [true, false]) {
+  const tree = buildTree(manager, false, false, internal);
+  assert.deepEqual(intervals(tree[1], false).pause, []);
+  assert.deepEqual(
+    intervals(tree[1], false).child,
+    internal
+      ? [
+          [5, 10],
+          [90, 95],
+        ]
+      : [],
+  );
+  assert.equal(tree[1].costs.calls, 10);
+  assert.deepEqual(folded(tree[1]), [[0, 100]]);
+}

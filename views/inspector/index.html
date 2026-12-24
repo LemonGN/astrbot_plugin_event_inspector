@@ -5,6 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>事件追踪</title>
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./objects.css" />
+    <link rel="stylesheet" href="./agent.css" />
+    <link rel="stylesheet" href="./capabilities.css" />
   </head>
   <body>
     <header>
@@ -15,10 +18,13 @@
       <span id="status" role="status">连接中</span>
       <div class="spacer"></div>
       <select id="mode" aria-label="采集内容" title="切换后对新事件生效">
-        <option value="basic">仅耗时</option>
-        <option value="standard">耗时 + 字段</option>
-        <option value="full" selected>完整追踪 · 含上下文</option>
+        <option value="basic">轻量追踪</option>
+        <option value="standard">消息调试</option>
+        <option value="learn" selected>学习模式</option>
+        <option value="full">Agent 调试</option>
+        <option value="custom">自定义</option>
       </select>
+      <button id="configure" hidden>追踪设置</button>
       <button id="capture" class="primary" disabled>开始追踪</button>
       <button id="clear" disabled>清空</button>
     </header>
@@ -33,8 +39,8 @@
           <input
             type="search"
             id="search"
-            aria-label="搜索消息、用户 ID、群组 ID、昵称、插件、钩子"
-            placeholder="搜索消息、ID、昵称、插件或钩子"
+            aria-label="搜索消息、用户 ID、群组 ID、昵称、插件、钩子、模型、工具、Skill、MCP 和子代理"
+            placeholder="消息、ID、插件、工具、Skill、MCP"
           />
           <div class="pair">
             <select id="user" aria-label="按用户 ID 分类"></select>
@@ -77,7 +83,21 @@
             <select id="layout" aria-label="树层级">
               <option value="execution">执行树</option>
               <option value="logical">触发关系</option>
+              <option value="tasks">按任务分组</option>
             </select>
+            <select id="level" aria-label="显示粒度" hidden>
+              <option value="business">业务流程</option>
+              <option value="key" selected>关键函数</option>
+              <option value="all">完整调用</option>
+            </select>
+            <label
+              class="helpers"
+              id="functions-toggle"
+              hidden
+              title="显示本次完整追踪采集到的 AstrBot 与插件内部 Python 函数"
+            >
+              <input type="checkbox" id="functions" />内部调用
+            </label>
             <label class="helpers" title="显示调度器递归、call_handler 等框架内部调用">
               <input type="checkbox" id="helpers" />显示框架辅助函数
             </label>
@@ -92,6 +112,21 @@
               <button id="out" title="缩小时间轴" aria-label="缩小时间轴">−</button>
               <button id="fit" title="恢复完整时间轴">100%</button>
               <button id="in" title="放大时间轴" aria-label="放大时间轴">+</button>
+            </div>
+            <div id="focus" hidden>
+              <select id="target" aria-label="关注对象"></select>
+              <button class="link" id="path" title="清除字段关注" hidden></button>
+              <label><input id="changed" type="checkbox" />只看变化</label>
+              <label><input id="errors" type="checkbox" />只看异常</label>
+              <input
+                type="search"
+                id="find"
+                placeholder="查找函数或插件"
+                aria-label="查找函数或插件"
+              />
+              <button id="prev-call" title="上一处">↑</button
+              ><button id="next-call" title="下一处">↓</button> <small id="hits"></small
+              ><button id="watch-count" class="link" hidden></button>
             </div>
             <div id="legend">
               <span><i class="active"></i>执行</span>
@@ -119,6 +154,51 @@
         </section>
       </article>
     </main>
+    <dialog id="settings">
+      <form id="capture-form">
+        <div class="line">
+          <h2>追踪设置</h2>
+          <select id="preset" aria-label="采集预设"></select
+          ><small id="estimate"></small>
+        </div>
+        <div class="settings-body">
+          <fieldset>
+            <legend>匹配范围 · 留空表示全部</legend>
+            <div class="scope">
+              <input id="scope-user" placeholder="用户 ID" maxlength="160" />
+              <input id="scope-group" placeholder="群组 ID" maxlength="160" />
+              <input id="scope-platform" placeholder="平台实例 ID" maxlength="160" />
+              <input id="scope-plugin" placeholder="第三方插件目录名" maxlength="160" />
+            </div>
+            <label><input id="once" type="checkbox" />仅下一条匹配消息</label>
+          </fieldset>
+          <div id="choices"></div>
+          <fieldset>
+            <legend>指定局部变量 · 仅采集函数边界</legend>
+            <textarea
+              rows="2"
+              id="locals"
+              placeholder="每行一个，例如 MyPlugin.hello:count"
+            ></textarea>
+            <small>请勾选对应的函数范围。变量按调用分别记录。</small>
+          </fieldset>
+          <fieldset>
+            <legend>单条记录上限</legend>
+            <label>对象数 <input type="number" id="maximum" min="1" max="256" required /></label>
+            <label
+              >快照字节 <input type="number" id="limit" min="65536" max="6000000" required
+            /></label>
+          </fieldset>
+          <p>
+            新设置只影响新消息。正文、提示词、工具结果和局部变量可能包含私人内容。关闭正文权限时，来源不明的字符串也会隐藏。
+          </p>
+        </div>
+        <div class="line footer">
+          <button id="cancel-settings" type="button">取消</button
+          ><button id="apply" type="submit" class="primary">开始追踪</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="confirm">
       <h2>清空追踪记录？</h2>
       <p>将停止追踪并删除所有已保存和正在记录的事件。</p>

@@ -13,6 +13,10 @@ export function eventSnapshot(doc, point) {
   const result = { time, source, label: time + " · " + source };
   if (value && typeof value === "object") result.value = value;
   else if (doc.info.mode === "basic") result.reason = "仅耗时模式没有记录事件快照";
+  else if (span.continuation != null) result.reason = "跨任务恢复切片仅记录时间与调用关系";
+  else if (span.internal) result.reason = "内部调用仅记录时间与调用关系";
+  else if (span.prior || (span.coverage && start))
+    result.reason = "此时尚未采集消息对象，请从分发切片查看";
   else if (!start && span.end == null) result.reason = "调用仍在运行，尚无结束快照";
   else result.reason = typeof value === "string" ? value : "此时间点没有事件快照";
   return result;

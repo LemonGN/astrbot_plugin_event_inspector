@@ -8,6 +8,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
 from astrbot.api.web import error_response, json_response, request
 
+from .capture import PRESETS
 from .hooks import Inspector
 from .store import History
 
@@ -49,6 +50,11 @@ class EventInspector(Star):
             "enabled": self.inspector.enabled,
             "mode": self.inspector.mode,
             "version": version,
+            "config": self.inspector.policy.export(),
+            "presets": {k: sorted(v) for k, v in PRESETS.items()},
+            "monitorWarning": self.inspector.monitor.error
+            if self.inspector.enabled and self.inspector.policy.monitor
+            else None,
             "skipped": self.inspector.skipped + self.history.failures,
             "running": [trace.summary() for trace in self.inspector.running.values()],
         }
@@ -75,13 +81,18 @@ class EventInspector(Star):
         if (
             not isinstance(body, dict)
             or not isinstance(body.get("enabled"), bool)
-            or body.get("mode") not in ("basic", "standard", "full")
+            or body.get("mode") not in (*PRESETS, "custom")
         ):
             return error_response("追踪配置无效")
         async with self.lock:
             if self.closed:
                 return error_response("插件已卸载")
-            self.inspector.configure(body["enabled"], body["mode"])
+            try:
+                self.inspector.configure(
+                    body["enabled"], body["mode"], body.get("config")
+                )
+            except ValueError:
+                return error_response("请检查范围、局部变量和采集上限", status_code=400)
         return await self.state()
 
     async def clear(self):

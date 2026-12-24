@@ -6,13 +6,17 @@ function boundary(row, edge) {
 }
 
 // Points are in event time, independent of zoom or the CSS minimum bar width.
-function nearestBoundary(points, time, direction = 0) {
+function nearestBoundary(points, time, direction = 0, preferred) {
   let best = null;
   let distance = Infinity;
   for (const point of points) {
     if (direction && (point.at - time) * direction <= 0) continue;
     const delta = Math.abs(point.at - time);
-    if (delta < distance || (delta === distance && point.at < best.at)) {
+    if (
+      delta < distance ||
+      (delta === distance &&
+        (point.at < best.at || (point.at === best.at && point.id === preferred)))
+    ) {
       best = point;
       distance = delta;
     }
@@ -34,6 +38,7 @@ export function bindNavigation(view, zoomBy, onChange) {
     if (changed) onChange(point);
     if (point === null) return;
     const position = (100 * point.at) / total + "%";
+    chart.style.setProperty("--at", position);
     cursor.style.setProperty("--at", position);
     ticks.style.setProperty("--at", position);
     readout.value = "+" + point.at / 1000 + " ms";
@@ -44,6 +49,8 @@ export function bindNavigation(view, zoomBy, onChange) {
   // chart while dragging, so never reuse screen coordinates across redraws.
   function visiblePoints(axis) {
     const box = view.getBoundingClientRect();
+    const edgeY =
+      chart.querySelector(".watch-strip")?.getBoundingClientRect().bottom ?? axis.bottom;
     const bottom = box.top + view.clientHeight;
     const left = chart.querySelector(".names").getBoundingClientRect().right;
     const right = box.left + view.clientWidth;
@@ -52,7 +59,7 @@ export function bindNavigation(view, zoomBy, onChange) {
       if (row.closed) continue;
       const rect = row.bar.getBoundingClientRect();
       if (rect.top >= bottom) break;
-      if (rect.bottom <= axis.bottom) continue;
+      if (rect.bottom <= edgeY) continue;
       for (const edge of ["start", "end"]) {
         const x = axis.left + (row[edge] / total) * axis.width;
         if (left <= x && x <= right) points.push(boundary(row, edge));
@@ -186,11 +193,19 @@ export function bindNavigation(view, zoomBy, onChange) {
     const direction = e.key === "ArrowRight" ? 1 : -1;
     const at = selected?.at ?? (direction > 0 ? -1 : total + 1);
     const points = panelPoints ?? visiblePoints(ticks.getBoundingClientRect());
-    const point = nearestBoundary(points, at, direction);
+    const point = nearestBoundary(
+      points,
+      at,
+      direction,
+      Number(chart.querySelector(".row.picked")?.dataset.id),
+    );
     if (point) mark(point);
   });
 
   return {
+    locate(point) {
+      if (chart && rows.some((r) => r.id === point.id)) mark(point);
+    },
     maximize(large) {
       // Keep the same stepping range when the details panel covers the chart.
       panelPoints = large ? visiblePoints(ticks.getBoundingClientRect()) : null;

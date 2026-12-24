@@ -13,13 +13,53 @@ class Execution:
         self.tasks = WeakKeyDictionary()
         self.created = WeakKeyDictionary()
         self.next_task = 0
+        self.next_callback = 0
+        self.roots = WeakKeyDictionary()
+        self.registrations = WeakKeyDictionary()
+        self.frames = {}
+        self.wrapped = set()
+        self.parked = {}
+        self.notifications = {}
         self.executing = {}
         self.suspended = {}
         self.links = []
         self.published = {}
         self.latest_message = {}
         self.delivering = {}
-        self.remaining = 24000
+        self.remaining = 48000
+
+    def clear(self):
+        self.frames.clear()
+        self.wrapped.clear()
+        self.parked.clear()
+        self.notifications.clear()
+        self.suspended.clear()
+        self.created.clear()
+        self.registrations.clear()
+
+    def number(self, task):
+        if task not in self.tasks:
+            self.next_task += 1
+            self.tasks[task] = self.next_task
+        return self.tasks[task]
+
+    def spawned(self, task, caller, at=None):
+        if task not in self.created:
+            self.created[task] = (caller, at)
+
+    def callback(self, parent, name, registered, source=None, frame=None):
+        span = self.trace.begin(parent, "callback", name, detached=True, frame=frame)
+        if span is not None:
+            self.next_callback += 1
+            span.update(
+                callback=self.next_callback, relation="callback", registered=registered
+            )
+            self.trace.mark("callback", span, span["start"])
+            if registered is not None:
+                self.link(self.trace.spans[parent], span, "register", registered)
+            if source:
+                self.link(source, span, "complete", source["end"] or span["start"])
+        return span
 
     def attach(self, span, caller):
         """Attach an entered function to its task or the event root.
@@ -29,20 +69,33 @@ class Execution:
             caller: Inherited context, possibly from the creating task.
         """
         task = asyncio.current_task()
-        if task not in self.tasks:
-            self.next_task += 1
-            self.tasks[task] = self.next_task
-        span["task"] = self.tasks[task]
-        if task not in self.executing:
-            span.update(parent=0, taskRoot=True)
-            if caller:
-                creator = self.trace.spans[caller]
-                span["creator"] = caller
-                created = self.created.get(task)
-                if created is not None:
-                    span["created"] = created
-                self.link(creator, span, "task", created)
+        previous = self.executing.get(task)
+        if task is None:
+            if previous is not None:
+                span["callback"] = previous.get("callback")
             return
+        span["task"] = self.number(task)
+        if previous is None:
+            creator, created = self.created.get(task, (0, None))
+            span.update(
+                parent=creator,
+                taskRoot=True,
+                relation="spawn" if creator else "unresolved",
+            )
+            if (
+                creator == 0
+                and created == 0
+                and self.trace.root.get("coverage") == "background"
+            ):
+                span.update(relation="background", created=0)
+            self.roots[task] = span["id"]
+            if creator:
+                span.update(creator=creator, created=created)
+                if created is not None:
+                    self.link(self.trace.spans[creator], span, "task", created)
+            return
+        span["caller"] = previous["id"]
+        span["relation"] = "call"
 
         # While iterating a generator, only a downstream dispatch inherits
         # the paused yield chain. Ordinary calls keep their actual caller.
@@ -62,6 +115,8 @@ class Execution:
                     span["yieldIndex"] = owner.get("yields")
                     span["yieldOwner"] = owner["id"]
             span["parent"] = caller
+            if caller != span["caller"]:
+                span["relation"] = "yield"
         if span["name"] in ("ResultDecorateStage.process", "RespondStage.process"):
             parent = self.trace.spans[span["parent"]]
             if parent.get("yieldIndex"):
@@ -100,6 +155,15 @@ class Execution:
             turn: Current AgentTurn.
             payload: The payload before the journal's defensive copy.
         """
+        # One notification can wake multiple readers. Further events can
+        # accumulate before those readers actually get a chance to resume.
+        for task, (waiting, _) in self.parked.items():
+            if (
+                waiting["name"] == "AgentTurn.events"
+                and waiting.get("turnId") == turn.id
+                and task not in self.notifications
+            ):
+                self.notifications[task] = (source, self.trace.now())
         if not isinstance(payload, (MessageCompleted, TextDelta, TurnFinished)):
             return
         if len(self.published) >= 4096:
@@ -139,6 +203,23 @@ class Execution:
                 break
             parent = self.trace.spans[parent["parent"]]
 
+    def resume_span(self, span, task):
+        """Keep a generator's identity but time a different consumer separately."""
+        if task is None or span.get("task") == self.number(task):
+            return span
+        caller = self.executing.get(task)
+        segment = self.trace.begin(
+            caller["id"] if caller else 0,
+            "slice",
+            span["name"] + " · 恢复",
+            continuation=span["id"],
+            internal=span.get("internal", False),
+            prior=True,
+        )
+        if segment:
+            self.link(span, segment, "resume", segment["start"])
+        return segment
+
     def switch(self, task, span):
         """Charge time only to the innermost executing function of this task.
 
@@ -162,6 +243,32 @@ class Execution:
             else:
                 self.trace.limited = True
 
+    def park(self, task):
+        """Start one wait for the innermost active call, not every await frame."""
+        span = self.executing.get(task)
+        if span is None or self.trace.finished or self.remaining <= 0:
+            return
+        self.switch(task, None)
+        point = [self.trace.now(), None]
+        span["waits"].append(point)
+        self.parked[task] = (span, point)
+        if span["name"] == "AgentTurn.events":
+            span["waitReason"] = "等待 Turn 的新事件"
+        elif span["name"] == "AgentTurn.result":
+            span["waitReason"] = "等待 Turn 完成"
+
+    def unpark(self, task):
+        parked = self.parked.pop(task, None)
+        if parked and not self.trace.finished:
+            span, point = parked
+            point[1] = self.trace.now()
+            notification = self.notifications.pop(task, None)
+            if notification and span["end"] is None:
+                source, at = notification
+                self.link(source, span, "wake", at, received=point[1])
+            if span["end"] is None:
+                self.switch(task, span)
+
     @types.coroutine
     def drive(self, awaitable, task):
         """Forward the outer await protocol, including cancellation, unchanged.
@@ -181,19 +288,12 @@ class Execution:
         try:
             pending = next(iterator)
             while True:
-                span = self.executing.get(task)
-                point = None
-                if span is not None and self.remaining > 0 and not self.trace.finished:
-                    self.switch(task, None)
-                    point = [self.trace.now(), None]
-                    span["waits"].append(point)
+                self.park(task)
                 try:
                     try:
                         value = yield pending
                     finally:
-                        if point is not None and not self.trace.finished:
-                            point[1] = self.trace.now()
-                            self.switch(task, span)
+                        self.unpark(task)
                 except GeneratorExit:
                     iterator.close()
                     raise

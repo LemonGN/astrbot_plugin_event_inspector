@@ -9,6 +9,7 @@ from pathlib import Path
 
 from astrbot import logger
 
+SPAN_PAGE = 512
 MAX_COUNT = 500
 MAX_BYTES = 64 * 1024 * 1024
 
@@ -30,6 +31,10 @@ class History:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, started REAL,"
                 " summary TEXT NOT NULL, payload BLOB NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS span_pages (event_id TEXT, page INTEGER,"
+                " data BLOB NOT NULL, PRIMARY KEY(event_id, page)) WITHOUT ROWID"
             )
             return {
                 key: json.loads(summary)
@@ -53,9 +58,21 @@ class History:
 
     def _save(self, trace):
         export = trace.export()
-        payload = zlib.compress(
-            json.dumps(export, ensure_ascii=False, separators=(",", ":")).encode(), 3
-        )
+
+        def encode(value):
+            return zlib.compress(
+                json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(), 3
+            )
+
+        pages = []
+        spans = export["spans"]
+        if export["info"].get("schema") == 3 and len(spans) > SPAN_PAGE:
+            pages = [
+                (trace.id, i, encode(spans[i : i + SPAN_PAGE]))
+                for i in range(0, len(spans), SPAN_PAGE)
+            ]
+            export = {**export, "spans": [], "spanPages": len(pages)}
+        payload = encode(export)
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute(
                 "INSERT OR REPLACE INTO events VALUES (?,?,?,?)",
@@ -66,16 +83,21 @@ class History:
                     payload,
                 ),
             )
+            conn.execute("DELETE FROM span_pages WHERE event_id=?", (trace.id,))
+            conn.executemany("INSERT INTO span_pages VALUES (?,?,?)", pages)
             obsolete = []
             size = 0
             for i, (key, length) in enumerate(
                 conn.execute(
-                    "SELECT id, length(payload) FROM events ORDER BY started DESC"
+                    "SELECT id, length(payload) + COALESCE((SELECT sum(length(data)) "
+                    "FROM span_pages WHERE event_id = events.id), 0) "
+                    "FROM events ORDER BY started DESC"
                 )
             ):
                 size += length
                 if size > MAX_BYTES or i >= MAX_COUNT:
                     obsolete.append((key,))
+            conn.executemany("DELETE FROM span_pages WHERE event_id=?", obsolete)
             conn.executemany("DELETE FROM events WHERE id=?", obsolete)
             return obsolete
 
@@ -100,14 +122,31 @@ class History:
 
     def read(self, key):
         with closing(sqlite3.connect(self.path)) as conn:
+            # Read the manifest and pages from the same snapshot during eviction.
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT payload FROM events WHERE id=?", (key,)
             ).fetchone()
             if row:
-                return json.loads(zlib.decompress(row[0]))
+                doc = json.loads(zlib.decompress(row[0]))
+                count = doc.pop("spanPages", 0)
+                if count:
+                    rows = conn.execute(
+                        "SELECT page, data FROM span_pages WHERE event_id=? ORDER BY page",
+                        (key,),
+                    )
+                    for offset, data in rows:
+                        if offset != len(doc["spans"]):
+                            return None
+                        doc["spans"].extend(json.loads(zlib.decompress(data)))
+                        count -= 1
+                    if count or len(doc["spans"]) != doc["info"]["spanCount"] + 1:
+                        return None
+                return doc
 
     def _delete_all(self):
         with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DELETE FROM span_pages")
             conn.execute("DELETE FROM events")
 
     async def clear(self):
