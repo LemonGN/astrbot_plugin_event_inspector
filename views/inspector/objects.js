@@ -1,4 +1,5 @@
 import { $, el, button, select, duration } from "./ui.js";
+import { axis, onProject, place } from "./axis.js";
 import {
   gap,
   missing,
@@ -397,8 +398,7 @@ export function explorer(redraw, go) {
           jump(w, p);
         });
         bar.title = where(doc, p) + " · " + text;
-        bar.style.left = "min(calc(100% - 5px)," + (100 * p.at) / total + "%)";
-        bar.style.width = (100 * (end - p.at)) / total + "%";
+        onProject(bar, () => place(bar, axis.fraction(p.at), axis.fraction(end), true));
         if (typeof p.value === "number" || typeof p.value === "boolean") {
           const y = typeof p.value === "boolean" ? +p.value : (p.value - lo) / (hi - lo || 1);
           bar.style.bottom = 2 + 8 * y + "px";

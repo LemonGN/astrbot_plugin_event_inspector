@@ -1,3 +1,5 @@
+import { axis, onProject } from "./axis.js";
+
 export const gestures =
   "左侧滚轮上下滚动 · 右侧滚轮缩放时间轴 · Shift + 滚轮横移 · 中键拖动视图\n点击时间条定位到开始 · 拖动或按 ← → 在可见起止点间移动";
 
@@ -24,8 +26,8 @@ function nearestBoundary(points, time, direction = 0, preferred) {
   return best;
 }
 
-export function bindNavigation(view, zoomBy, onChange) {
-  let chart, rows, total, ticks, readout, cursor, drag;
+export function bindNavigation(view, zoomBy, revealStart, onChange) {
+  let chart, rows, total, ticks, readout, drag;
   let selected, panelPoints;
   let resetScroll = false;
 
@@ -33,35 +35,41 @@ export function bindNavigation(view, zoomBy, onChange) {
     const changed =
       point?.id !== selected?.id || point?.edge !== selected?.edge || point?.at !== selected?.at;
     selected = point;
-    chart.classList.toggle("marked", point !== null);
+    positionCursor();
     readout.hidden = point === null;
     if (changed) onChange(point);
     if (point === null) return;
-    const position = (100 * point.at) / total + "%";
-    chart.style.setProperty("--at", position);
-    cursor.style.setProperty("--at", position);
-    ticks.style.setProperty("--at", position);
     readout.value = "+" + point.at / 1000 + " ms";
     readout.title = "距事件开始 " + point.at + " μs · ← → 切换时间点";
   }
 
+  function positionCursor() {
+    const position = selected ? axis.fraction(selected.at) : -1;
+    const visible = position >= 0 && position <= 1;
+    chart.classList.toggle("marked", visible);
+    if (visible) chart.style.setProperty("--at", position * 100 + "%");
+  }
+
   // Only collect on a new gesture. A running event can replace the entire
   // chart while dragging, so never reuse screen coordinates across redraws.
-  function visiblePoints(axis) {
+  function visiblePoints(ruler) {
     const box = view.getBoundingClientRect();
     const edgeY =
-      chart.querySelector(".watch-strip")?.getBoundingClientRect().bottom ?? axis.bottom;
+      chart.querySelector(".watch-strip")?.getBoundingClientRect().bottom ?? ruler.bottom;
     const bottom = box.top + view.clientHeight;
     const left = chart.querySelector(".names").getBoundingClientRect().right;
-    const right = box.left + view.clientWidth;
+    const right = Math.min(
+      box.left + view.clientWidth,
+      view.parentElement.getBoundingClientRect().right,
+    );
     const points = [];
     for (const row of rows) {
-      if (row.closed) continue;
+      if (row.closed || row.bar.hidden) continue;
       const rect = row.bar.getBoundingClientRect();
       if (rect.top >= bottom) break;
       if (rect.bottom <= edgeY) continue;
       for (const edge of ["start", "end"]) {
-        const x = axis.left + (row[edge] / total) * axis.width;
+        const x = ruler.left + axis.fraction(row[edge]) * ruler.width;
         if (left <= x && x <= right) points.push(boundary(row, edge));
       }
     }
@@ -69,10 +77,10 @@ export function bindNavigation(view, zoomBy, onChange) {
   }
 
   function seek(clientX) {
-    const axis = ticks.getBoundingClientRect();
-    if (!axis.width) return;
-    const points = drag ? (drag.points ??= visiblePoints(axis)) : visiblePoints(axis);
-    const point = nearestBoundary(points, ((clientX - axis.left) * total) / axis.width);
+    const ruler = ticks.getBoundingClientRect();
+    if (!ruler.width) return;
+    const points = drag ? (drag.points ??= visiblePoints(ruler)) : visiblePoints(ruler);
+    const point = nearestBoundary(points, axis.time((clientX - ruler.left) / ruler.width));
     if (point && point.at !== selected?.at) mark(point);
   }
 
@@ -118,7 +126,7 @@ export function bindNavigation(view, zoomBy, onChange) {
       pan,
       x: e.clientX,
       y: e.clientY,
-      left: view.scrollLeft,
+      start: axis.time(view.scrollLeft / axis.width),
       top: view.scrollTop,
     };
     if (pan) {
@@ -135,7 +143,7 @@ export function bindNavigation(view, zoomBy, onChange) {
     const dx = e.clientX - drag.x;
     const dy = e.clientY - drag.y;
     if (drag.pan) {
-      view.scrollTo(drag.left - dx, drag.top - dy);
+      view.scrollTo(axis.fraction(drag.start) * axis.width - dx, drag.top - dy);
       return;
     }
     // Leave ordinary clicks on the row (including yield snapshots). Once a
@@ -169,8 +177,8 @@ export function bindNavigation(view, zoomBy, onChange) {
     const point = boundary(row, "start");
     point.folded = row.closed;
     mark(point);
-    const x = (ticks.clientWidth * point.at) / total;
-    if (x < view.scrollLeft) view.scrollLeft = x - 16;
+    const x = ticks.clientWidth * axis.fraction(point.at);
+    if (x < view.scrollLeft) revealStart(point.at);
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -222,7 +230,7 @@ export function bindNavigation(view, zoomBy, onChange) {
       total = duration;
       ticks = chart.querySelector(".ticks");
       readout = chart.querySelector(".time-readout");
-      cursor = chart.querySelector(".time-cursor");
+      onProject(chart.querySelector(".time-cursor"), positionCursor);
       if (resetScroll) view.scrollTo(0, 0);
       resetScroll = false;
       if (drag) drag.points = null;

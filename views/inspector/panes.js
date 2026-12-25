@@ -17,9 +17,56 @@ function preferences() {
   }
 }
 
-export function setupPanes(navigation) {
+function setRange(handle, min, max, value) {
+  const pixels = Math.round(clamp(value, min, max));
+  handle.setAttribute("aria-valuemin", min);
+  handle.setAttribute("aria-valuemax", max);
+  handle.setAttribute("aria-valuenow", pixels);
+  handle.setAttribute("aria-valuetext", pixels + " 像素");
+  return pixels;
+}
+
+// The tree grows to the right, while the details pane grows left or up.
+function bindDivider(handle, direction, onResize, save) {
+  let drag;
+  const vertical = () => handle.getAttribute("aria-orientation") === "vertical";
+  const size = () => Number(handle.getAttribute("aria-valuenow"));
+  function resize(value) {
+    const min = Number(handle.getAttribute("aria-valuemin"));
+    const max = Number(handle.getAttribute("aria-valuemax"));
+    const requested = Math.round(clamp(value, min, max));
+    if (requested !== size()) onResize(requested);
+  }
+  handle.onpointerdown = (e) => {
+    if (e.button !== 0 || drag) return;
+    const axis = vertical() ? "clientX" : "clientY";
+    drag = { id: e.pointerId, axis, coordinate: e[axis], initial: size() };
+    handle.setPointerCapture(e.pointerId);
+  };
+  handle.onpointermove = (e) => {
+    if (drag?.id !== e.pointerId || !handle.hasPointerCapture(e.pointerId)) return;
+    resize(drag.initial + direction * (e[drag.axis] - drag.coordinate));
+  };
+  handle.onlostpointercapture = () => {
+    drag = null;
+    save();
+  };
+  handle.onkeydown = (e) => {
+    const keys = vertical() ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+    const index = keys.indexOf(e.key);
+    if (index === -1) return;
+    e.preventDefault();
+    resize(size() + direction * (index === 0 ? -25 : 25));
+    save();
+  };
+}
+
+export function setupPanes(navigation, resizeTimeline) {
   const trace = $("trace"),
     list = $("event-list"),
+    area = $("chart-area"),
+    timeline = $("timeline"),
+    treeDivider = $("tree-divider"),
     divider = $("divider");
   const toolbar = trace.querySelector(".toolbar");
   const summary = trace.querySelector(".summary");
@@ -34,13 +81,13 @@ export function setupPanes(navigation) {
   let dock = saved.dock === "right" ? "right" : "bottom";
   let hidden = saved.hidden === true;
   let full = false;
-  let drag;
+  let treeWidth = Number.isFinite(saved.treeWidth) ? saved.treeWidth : null;
 
   function save() {
     try {
       localStorage.setItem(
         key,
-        JSON.stringify({ ...split, dock, hidden, listHidden: list.hidden }),
+        JSON.stringify({ ...split, dock, hidden, treeWidth, listHidden: list.hidden }),
       );
     } catch {
       // The controls still work for the lifetime of this page.
@@ -72,13 +119,34 @@ export function setupPanes(navigation) {
     const { total, min, max } = limits(side);
     if (!total) return;
     const orientation = side ? "right" : "bottom";
-    const pixels = Math.round(clamp(requested ?? split[orientation] * total, min, max));
+    const pixels = setRange(divider, min, max, requested ?? split[orientation] * total);
     if (requested != null) split[orientation] = pixels / total;
     trace.style.setProperty("--detail-size", pixels + "px");
-    divider.setAttribute("aria-valuemin", min);
-    divider.setAttribute("aria-valuemax", max);
-    divider.setAttribute("aria-valuenow", pixels);
-    divider.setAttribute("aria-valuetext", pixels + " 像素");
+  }
+
+  // On extremely deep trees, scroll the pair instead of merging branches.
+  // Reserve space for the fold control, a short name, the axis and scrollbar.
+  const minIndent = 5;
+  let depth = 0,
+    minTreeWidth = 158;
+  function setTreeDepth(levels) {
+    depth = levels;
+    minTreeWidth = Math.max(158, 124 + depth * minIndent);
+    timeline.style.minWidth = minTreeWidth + 112 + "px";
+  }
+
+  function sizeTree(chart, viewport) {
+    // Use roomier guides unless that would take more than half the viewport.
+    const min = Math.max(minTreeWidth, Math.min(Math.floor(viewport / 2), 144 + depth * 7));
+    const max = Math.max(min, viewport - Math.min(180, Math.ceil(viewport / 3)));
+    const preferred = treeWidth ?? Math.min(368, viewport * 0.45);
+    const width = setRange(treeDivider, min, max, preferred);
+    const indent = clamp((width - 144) / Math.max(1, depth), minIndent, 12);
+    if (width >= area.clientWidth + area.scrollLeft) area.scrollLeft = area.scrollWidth;
+    chart.style.setProperty("--tree", width + "px");
+    chart.style.setProperty("--indent", indent + "px");
+    treeDivider.style.left = width - dividerSize + "px";
+    return width;
   }
 
   function layout() {
@@ -130,35 +198,19 @@ export function setupPanes(navigation) {
   toggle.onclick = () => showDetails(hidden);
   $("maximize").onclick = () => maximize(!full);
 
-  divider.onpointerdown = (e) => {
-    if (e.button !== 0 || drag) return;
-    const side = trace.dataset.dock === "right";
-    const panel = $("details").getBoundingClientRect();
-    drag = {
-      id: e.pointerId,
-      side,
-      coordinate: side ? e.clientX : e.clientY,
-      initial: side ? panel.width : panel.height,
-    };
-    divider.setPointerCapture(e.pointerId);
-  };
-  divider.onpointermove = (e) => {
-    if (drag?.id !== e.pointerId || !divider.hasPointerCapture(e.pointerId)) return;
-    const { side, initial, coordinate } = drag;
-    size(side, initial + coordinate - (side ? e.clientX : e.clientY));
-  };
-  divider.onlostpointercapture = () => {
-    drag = null;
-    save();
-  };
-  divider.onkeydown = (e) => {
-    const side = trace.dataset.dock === "right";
-    const keys = side ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
-    const index = keys.indexOf(e.key);
-    if (index === -1) return;
-    e.preventDefault();
-    const current = side ? $("details").offsetWidth : $("details").offsetHeight;
-    size(side, current + (index === 0 ? 25 : -25));
+  bindDivider(divider, -1, (value) => size(trace.dataset.dock === "right", value), save);
+  bindDivider(
+    treeDivider,
+    1,
+    (value) => {
+      treeWidth = value;
+      resizeTimeline();
+    },
+    save,
+  );
+  treeDivider.ondblclick = () => {
+    treeWidth = null;
+    resizeTimeline();
     save();
   };
 
@@ -167,6 +219,8 @@ export function setupPanes(navigation) {
   for (const node of [trace, summary, toolbar]) observer.observe(node);
   return {
     layout,
+    setTreeDepth,
+    sizeTree,
     restore: () => maximize(false),
     reveal: () => {
       if (hidden) showDetails(true);

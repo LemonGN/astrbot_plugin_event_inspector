@@ -52,14 +52,14 @@ window.AstrBotPluginView.apiGet = async path => path === "state" ?
 """
 
 
-def load(page, snapshots=False):
+def load(page, snapshots=False, extra=""):
     page.route(
         "https://test.invalid/*",
         lambda route: route.fulfill(
             path=VIEW / Path(urlsplit(route.request.url).path).name
         ),
     )
-    page.add_init_script(BRIDGE + (SNAPSHOTS if snapshots else ""))
+    page.add_init_script(BRIDGE + (SNAPSHOTS if snapshots else "") + extra)
     page.goto("https://test.invalid/index.html")
 
 
@@ -163,6 +163,169 @@ def check(page):
     assert scroll() == [0, top + 20]
 
 
+def check_deep_zoom(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    # A one-microsecond call in a one-second event is narrower than a pixel.
+    load(page, snapshots=True, extra="spans[2].end = spans[2].start + 1;")
+    loc = page.locator
+    bar = loc('.row[data-id="2"] .bar')
+    fit = loc("#fit")
+    view = loc("#timeline")
+    expect(bar).to_be_visible()
+    viewport = loc(".ticks").bounding_box()["width"]
+    bar.dblclick()
+    expect(fit).to_have_text("78000000%")
+    expect(loc(".time-readout")).to_have_text("+200 ms")
+    box = bar.bounding_box()
+    assert abs(box["width"] - viewport * 0.78) < 1
+    loc("#pin").click()
+    page.keyboard.press("ArrowRight")
+    expect(loc(".time-readout")).to_have_text("+200.001 ms")
+    # Check actual geometry, not just the zoom readout.
+    x = box["x"] + box["width"] / 4
+    page.mouse.move(x, box["y"] + 5)
+    page.mouse.wheel(0, -400)
+    expect(fit).to_have_text("156000000%")
+    enlarged = bar.bounding_box()
+    assert abs(enlarged["width"] - 2 * box["width"]) < 1
+    assert abs(enlarged["x"] + enlarged["width"] / 4 - x) < 2
+    page.keyboard.down("Shift")
+    page.mouse.wheel(0, 50)
+    page.keyboard.up("Shift")
+    page.wait_for_function(
+        "x => Math.abs(document.querySelector('.row.picked .bar').getBoundingClientRect().left - x) < 1",
+        arg=enlarged["x"] - 50,
+    )
+    loc("#in").click()
+    expect(fit).to_have_text("312000000%")
+    assert abs(bar.bounding_box()["width"] - 4 * box["width"]) < 1
+    resize_pane(page, loc("#tree-divider"), -40)
+    assert abs(bar.bounding_box()["width"] - (viewport + 40) * 3.12) < 1
+    expect(loc("#unpin")).to_contain_text("+200 ms")
+    # The scroll surface moves down the event as we approach its edge.
+    for _ in range(2):
+        view.evaluate("el => el.scrollLeft = el.scrollWidth")
+        page.wait_for_function("""() => {
+            const view = document.getElementById('timeline');
+            return view.scrollLeft + view.clientWidth < view.scrollWidth - 100;
+        }""")
+    expect(bar).to_be_hidden()
+    fit.click()
+    expect(fit).to_have_text("100%")
+    expect(bar).to_be_visible()
+    assert view.evaluate(
+        "el => el.scrollLeft === 0 && el.clientWidth === el.scrollWidth"
+    )
+    expect(loc(".time-readout")).to_have_text("+200.001 ms")
+    assert not errors, errors
+
+
+def resize_pane(page, separator, dx, dy=0):
+    rect = separator.bounding_box()
+    x = rect["x"] + rect["width"] / 2
+    y = rect["y"] + rect["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + dx, y + dy, steps=4)
+    page.mouse.up()
+
+
+def check_tree_width(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    # Keep the deep branch out of the initial view until helpers are enabled.
+    load(
+        page,
+        snapshots=True,
+        extra="""
+        let parentId = 2;
+        for (let i = 0; i < 26; i++) {
+          add(parentId, 205, 395, { helper: true, name: "Deep.call." + i });
+          parentId = spans.length - 1;
+        }
+        """,
+    )
+    loc = page.locator
+    chart = loc("#timeline")
+    tree = loc(".ruler .names")
+    separator = loc("#tree-divider")
+
+    def width():
+        return tree.bounding_box()["width"]
+
+    expect(loc(".time-readout")).to_have_text("+0 ms")
+    expect(tree).not_to_contain_text("总耗时")
+    expect(chart.locator(".elapsed")).to_have_count(0)
+    expect(loc(".event-card .elapsed").first).to_be_visible()
+    expect(loc('.row[data-id="1"] .label')).to_have_attribute(
+        "title", re.compile("总耗时 750 ms")
+    )
+    original = width()
+    loc('.row[data-id="1"] .bar').click()
+    loc("#pin").click()
+    loc("#in").click()
+    chart.evaluate(
+        "el=>{el.scrollLeft=el.querySelector('.ticks').clientWidth*0.07;el.scrollTop=32}"
+    )
+    resize_pane(page, separator, 90, 20)
+    assert width() == original + 90
+    separator.press("ArrowLeft")
+    assert width() == original + 65
+    expect(loc(".row.picked")).to_have_attribute("data-id", "1")
+    expect(loc(".time-readout")).to_have_text("+100 ms")
+    expect(loc("#unpin")).to_contain_text("+100 ms")
+    expect(loc("#fit")).to_have_text("200%")
+    assert chart.evaluate("""el => el.scrollTop === 32 &&
+        Math.abs(el.scrollLeft / el.querySelector('.ticks').clientWidth - 0.07) < 0.002""")
+    loc("#fit").click()
+    resize_pane(page, separator, -600)
+    narrow = width()
+    assert narrow == int(separator.get_attribute("aria-valuemin")) < original
+    loc("#helpers").check()
+    expect(loc(".label", has_text="Deep.call.25")).to_have_count(1)
+    assert width() > narrow
+    resize_pane(page, separator, -400)
+    assert width() == int(separator.get_attribute("aria-valuemin"))
+    loc("#dock-right").click()
+    for window in (1440, 390):
+        page.set_viewport_size({"width": window, "height": 900})
+        page.wait_for_function("""() => {
+            const el = document.querySelector('#timeline');
+            return el.clientWidth === el.querySelector('.chart').offsetWidth;
+        }""")
+        assert chart.evaluate("""el => {
+            const end = document.getElementById('tree-divider').getBoundingClientRect();
+            return [...el.querySelectorAll('.row')].every(row => {
+                const guide = row.querySelector('.guide');
+                const icon = row.querySelector('.fold,.leaf').getBoundingClientRect();
+                const track = row.querySelector('.track').getBoundingClientRect();
+                return (!guide || (guide.scrollWidth <= guide.clientWidth &&
+                    guide.getBoundingClientRect().right <= icon.left)) &&
+                    icon.right < end.left && row.querySelector('.label').clientWidth >= 24 &&
+                    Math.abs(track.left - end.right) < 1 && track.width >= 100;
+            });
+        }""")
+    page.set_viewport_size({"width": 320, "height": 900})
+    assert loc("#chart-area").evaluate("el => el.scrollWidth > el.clientWidth")
+    assert chart.evaluate("""el => {
+        const last = el.querySelectorAll('.row .guide');
+        const deepest = Math.max(...[...last].map(guide => guide.clientWidth));
+        return deepest >= (28 - 1) * 5;
+    }""")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    loc("#dock-bottom").click()
+    loc('.row[data-id="1"] .fold').click()
+    assert width() == narrow
+    resize_pane(page, separator, 80)
+    page.reload()
+    expect(loc(".time-readout")).to_have_text("+0 ms")
+    assert width() == narrow + 80
+    separator.dblclick()
+    assert width() == original
+    assert not errors, errors
+
+
 def check_panes(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -172,15 +335,6 @@ def check_panes(page):
     panel = loc("#details")
     separator = loc("#divider")
     cursor = loc(".time-readout")
-
-    def resize(dx, dy):
-        rect = separator.bounding_box()
-        x = rect["x"] + rect["width"] / 2
-        y = rect["y"] + rect["height"] / 2
-        page.mouse.move(x, y)
-        page.mouse.down()
-        page.mouse.move(x + dx, y + dy, steps=4)
-        page.mouse.up()
 
     def bounds():
         return chart.bounding_box(), panel.bounding_box()
@@ -193,7 +347,7 @@ def check_panes(page):
     expect(cursor).to_have_text("+0 ms")
     original, below = bounds()
     assert original["y"] + original["height"] < below["y"]
-    resize(0, -30)
+    resize_pane(page, separator, 0, -30)
     bottom_height = panel.bounding_box()["height"]
     assert abs(bottom_height - below["height"] - 30) < 2
     loc('.row[data-id="1"] .bar').click()
@@ -208,7 +362,7 @@ def check_panes(page):
     side, right = bounds()
     assert side["x"] + side["width"] < right["x"]
     assert side["height"] > original["height"]
-    resize(-36, 40)
+    resize_pane(page, separator, -36, 40)
     assert abs(panel.bounding_box()["width"] - right["width"] - 36) < 2
     separator.press("ArrowLeft")
     side_width = panel.bounding_box()["width"]
@@ -224,6 +378,7 @@ def check_panes(page):
     assert abs(panel.bounding_box()["width"] - side_width) < 2
     loc("#maximize").click()
     expect(chart).to_be_hidden()
+    expect(loc("#tree-divider")).to_be_hidden()
     loc("#maximize").click()
     expect(chart).to_be_visible()
     assert abs(panel.bounding_box()["width"] - side_width) < 2
@@ -293,6 +448,9 @@ def check_embedded_panes(page):
     page.goto("https://test.invalid/host")
     loc = page.frame_locator("iframe").locator
     loc("#dock-right").click()
+    width = loc(".ruler .names").bounding_box()["width"]
+    resize_pane(page, loc("#tree-divider"), -35)
+    assert loc(".ruler .names").bounding_box()["width"] == width - 35
     loc("#toggle-details").click()
     loc("#toggle-list").click()
     expect(loc("#timeline")).to_be_visible()
@@ -418,7 +576,7 @@ def check_execution_tree(page, path):
     expect(page.locator(".row")).to_have_count(len(fixture["spans"]))
     child = page.locator(".row").filter(has_text="Probe.tasks.<locals>.child")
     expect(child.locator(".task")).to_have_count(1)
-    child.locator(".elapsed").click()
+    child.locator(".task").click()
     page.locator("#tabs button").first.click()
     expect(page.locator("#panel")).to_contain_text("异步等待")
     page.locator("#layout").select_option("tasks")
@@ -506,8 +664,12 @@ def check_objects(page, path):
     loc(".watch-row .track").hover()
     page.mouse.wheel(0, -270)
     expect(loc("#fit")).not_to_have_text("100%")
-    page.wait_for_timeout(90)
+    resize_pane(page, loc("#tree-divider"), 70)
     assert abs(loc(".watch-label").bounding_box()["x"] - x) < 2
+    ticks = loc(".ticks").bounding_box()
+    for selector in (".watch-row .track", ".row.picked .track", ".time-cursor"):
+        rect = loc(selector).bounding_box()
+        assert rect["x"] == ticks["x"] and rect["width"] == ticks["width"]
     loc("#watch-count").click()
     expect(loc(".watch-row")).to_have_count(0)
     loc("#find").fill("Probe.twice")
@@ -645,6 +807,8 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         check(browser.new_page(viewport={"width": 1280, "height": 800}))
+        check_deep_zoom(browser.new_page(viewport={"width": 1360, "height": 870}))
+        check_tree_width(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_panes(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_embedded_panes(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_comparison(browser.new_page(viewport={"width": 1280, "height": 800}))

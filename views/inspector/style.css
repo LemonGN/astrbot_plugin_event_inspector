@@ -429,7 +429,7 @@ time,
     "chart" minmax(0, 1fr) / minmax(0, 1fr);
 }
 #trace[data-dock="hidden"] :is(#details, #divider),
-#trace[data-dock="full"] :is(#timeline, .toolbar, #divider) {
+#trace[data-dock="full"] :is(#chart-area, .toolbar, #divider) {
   display: none;
 }
 #trace[data-dock="full"] {
@@ -614,9 +614,14 @@ time,
   min-height: 100%;
   user-select: none;
 }
-#timeline {
+#chart-area {
   grid-area: chart;
-  min-width: 0;
+  display: grid;
+  grid-template: "viewport" minmax(0, 1fr) / 1fr;
+  overflow: auto;
+}
+#timeline {
+  grid-area: viewport;
   container: timeline / inline-size;
   overflow-anchor: none;
 }
@@ -704,14 +709,16 @@ time,
   left: 0;
   background: inherit;
   z-index: 2;
-  border-right: 1px solid var(--border);
-  padding: 0 10px;
+  padding: 0 14px 0 10px;
   min-width: 0;
 }
-.names .elapsed {
-  font-size: 11px;
-  margin-left: auto;
-  padding-left: 4px;
+.call-info {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  overflow: clip;
+  container: call / inline-size;
 }
 .ticks,
 .track {
@@ -850,9 +857,8 @@ button.relation-link {
   color: var(--dim);
   opacity: 0.65;
   font: 12px var(--mono);
-  letter-spacing: -1.2px;
-  max-width: 32%;
-  overflow: hidden;
+  /* Each ancestor uses two monospace characters, including its trailing space. */
+  letter-spacing: calc(var(--indent) / 2 - 1ch);
   flex-shrink: 0;
 }
 .fold,
@@ -929,8 +935,8 @@ button.relation-link {
   background: radial-gradient(circle, var(--color) 1px, transparent 1.5px) left center / 5px 4px
     repeat-x;
 }
-#divider {
-  grid-area: divider;
+#divider,
+#tree-divider {
   display: grid;
   place-items: center;
   background: var(--quiet);
@@ -939,23 +945,34 @@ button.relation-link {
   touch-action: none;
   user-select: none;
 }
-#divider:after {
+#divider {
+  grid-area: divider;
+}
+#tree-divider {
+  grid-area: viewport;
+  position: relative;
+  justify-self: start;
+  width: 7px;
+  z-index: 7;
+}
+#divider:after,
+#tree-divider:after {
   content: "";
   width: 44px;
   height: 3px;
   border-radius: 2px;
   background: var(--border);
 }
-#divider[aria-orientation="vertical"] {
+:is(#divider, #tree-divider)[aria-orientation="vertical"] {
   border-block: 0;
   border-inline: 1px solid var(--border);
   cursor: col-resize;
 }
-#divider[aria-orientation="vertical"]:after {
+:is(#divider, #tree-divider)[aria-orientation="vertical"]:after {
   width: 3px;
   height: 44px;
 }
-#divider:is(:hover, :focus-visible, :active):after {
+:is(#divider, #tree-divider):is(:hover, :focus-visible, :active):after {
   background: var(--blue);
 }
 #details {
@@ -1246,20 +1263,27 @@ form {
     gap: 6px;
   }
 }
-@container timeline (max-width: 560px) {
-  .names .elapsed,
-  .ruler .names .spacer + span {
-    display: none;
-  }
-  .guide {
-    letter-spacing: -2px;
-    max-width: 20%;
-  }
+@container call (max-width: 240px) {
   .row .tag {
     display: none;
   }
+}
+@container call (max-width: 145px) {
+  .row .task {
+    flex: none;
+    padding-inline: 2px;
+    margin-right: 3px;
+    max-width: 42%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row[data-delta="unknown"] .delta {
+    display: none;
+  }
+}
+@container timeline (max-width: 560px) {
   .names {
-    padding: 0 5px;
+    padding: 0 10px 0 5px;
   }
 }
 @media (max-width: 680px) {

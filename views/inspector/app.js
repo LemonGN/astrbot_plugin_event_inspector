@@ -8,6 +8,7 @@ import { showDetails, resetDetails, comparing, openTab, viewingDelegation } from
 import { eventSnapshot } from "./comparison.js";
 import { buildTree, intervals, lengthOf } from "./timeline.js";
 import { bindNavigation, gestures } from "./navigation.js";
+import { axis, onProject, place, project } from "./axis.js";
 
 const api = window.AstrBotPluginView;
 let current,
@@ -43,6 +44,7 @@ comparison.alignLinks = () => drawLinks(nodes[nodeId]);
 const navigation = bindNavigation(
   timeline,
   (factor, x) => scale(zoom * factor, undefined, x),
+  (at) => scale(zoom, at, 16),
   (point) => {
     const snapshot = eventSnapshot(current, point);
     if (current.policy && point) {
@@ -63,7 +65,7 @@ const navigation = bindNavigation(
   },
 );
 
-const panes = setupPanes(navigation);
+const panes = setupPanes(navigation, resizeTimeline);
 
 function eventMark() {
   const cursor = timeline.querySelector(".time-cursor");
@@ -71,7 +73,7 @@ function eventMark() {
   const selected = comparison.marker;
   if (!cursor || !selected) return;
   const pin = el("i", "agent-pin");
-  pin.style.left = (100 * selected.at) / Math.max(1, current.info.duration) + "%";
+  onProject(pin, () => place(pin, axis.fraction(selected.at)));
   pin.dataset.tag = selected.label + " · +" + duration(selected.at);
   cursor.append(pin);
 }
@@ -276,6 +278,7 @@ function choose(key, span) {
   current = null;
   collapsed.clear();
   zoom = 1;
+  leftFraction = 0;
   resetDetails();
   $("trace").hidden = true;
   $("empty").hidden = false;
@@ -414,10 +417,10 @@ function jump(id, at) {
   if (!row) return;
   const viewport = timeline.clientWidth - row.querySelector(".names").offsetWidth;
   timeline.scrollTop = row.offsetTop - (timeline.clientHeight - row.offsetHeight) / 2;
-  const track = row.querySelector(".track");
-  const x = ((at ?? nodes[id].span.start) * track.clientWidth) / Math.max(current.info.duration, 1);
+  const time = at ?? nodes[id].span.start;
+  const x = axis.fraction(time) * axis.width;
   if (x < timeline.scrollLeft || x > timeline.scrollLeft + viewport)
-    timeline.scrollLeft = x - viewport / 2;
+    scale(zoom, time);
   row.querySelector(".label").focus({ preventScroll: true });
 }
 
@@ -458,8 +461,7 @@ function drawLinks(node) {
   overlay.replaceChildren();
   if (!node?.links.length) return;
   const width = overlay.clientWidth;
-  const x = (at) =>
-    Math.max(4, Math.min(width - 4, (width * at) / Math.max(current.info.duration, 1)));
+  const x = (at) => Math.max(4, Math.min(width - 4, width * axis.fraction(at)));
   const y = (n) => n.row.offsetTop + n.row.offsetHeight / 2;
   for (const { source, target, link } of node.links) {
     const a = visible(source);
@@ -484,19 +486,23 @@ function drawLinks(node) {
 const intervalNames = { active: "执行", pause: "yield 暂停", wait: "异步等待", child: "子调用" };
 function paint(bar, node, closed) {
   const blocks = intervals(node, closed);
-  const start = node.span.start,
-    len = Math.max(1, node.end - start);
+  const start = node.span.start;
+  const parts = [];
   for (const [type, ranges] of Object.entries(blocks)) {
     // A streaming turn can yield thousands of short intervals. Paint a
     // single clipped layer in this case to keep zoom and polling cheap.
     if (ranges.length > 96) {
       const layer = el("i", "segment dense " + type);
-      const points = ranges.map(([a, b]) => {
-        const x = ((a - start) * 100) / len,
-          y = ((b - start) * 100) / len;
-        return `${x}% 0,${x}% 100%,${y}% 100%,${y}% 0`;
+      parts.push((relative) => {
+        const points = [];
+        for (const [a, b] of ranges) {
+          const x = Math.max(0, relative(a)) * 100,
+            y = Math.min(1, relative(b)) * 100;
+          if (x < y) points.push(`${x}% 0,${x}% 100%,${y}% 100%,${y}% 0`);
+        }
+        layer.hidden = !points.length;
+        if (points.length) layer.style.clipPath = "polygon(" + points.join(",") + ")";
       });
-      layer.style.clipPath = "polygon(" + points.join(",") + ")";
       layer.title =
         intervalNames[type] + " " + duration(lengthOf(ranges)) + " · " + ranges.length + " 段";
       bar.append(layer);
@@ -504,18 +510,22 @@ function paint(bar, node, closed) {
     }
     for (const [a, b] of ranges) {
       const part = el("i", "segment " + type);
-      part.style.left = ((a - start) * 100) / len + "%";
-      part.style.width = ((b - a) * 100) / len + "%";
+      parts.push((relative) => place(part, relative(a), relative(b)));
       part.title =
         intervalNames[type] + " " + duration(b - a) + " · +" + duration(a) + " → +" + duration(b);
       bar.append(part);
     }
   }
+  onProject(bar, () => {
+    const a = axis.fraction(start),
+      b = axis.fraction(node.end);
+    if (!place(bar, a, b)) return;
+    const left = Math.max(0, a);
+    const width = Math.min(1, b) - left;
+    const relative = (at) => (width ? (axis.fraction(at) - left) / width : 0);
+    for (const update of parts) update(relative);
+  });
   return lengthOf(blocks.active);
-}
-
-function treeWidth() {
-  return Math.min(432, Math.max(158, Math.round(timeline.clientWidth * 0.47)));
 }
 
 let redrawOnRestore = false;
@@ -523,18 +533,17 @@ function draw() {
   if (!current || !nodes) return;
   redrawOnRestore = !timeline.clientWidth;
   if (redrawOnRestore) return;
-  const scroll = [timeline.scrollLeft, timeline.scrollTop];
+  const scrollTop = timeline.scrollTop;
   const total = Math.max(1, current.info.duration);
   const chart = el("div", "chart");
   const boundaries = [];
-  const base = treeWidth();
-  chart.style.setProperty("--tree", base + "px");
+  let treeDepth = 0;
   const ruler = el("div", "ruler");
   const col = el("div", "names");
   col.title = gestures;
   const readout = el("output", "time-readout");
   readout.setAttribute("aria-label", "选定时间");
-  col.append(el("span", "", "调用"), readout, el("span", "spacer"), el("span", "", "总耗时"));
+  col.append(el("span", "", "调用"), readout);
   const ticks = el("div", "ticks");
   ticks.title = gestures;
   ruler.append(col, ticks);
@@ -567,14 +576,17 @@ function draw() {
       // Resolve the clicked time, regardless of which layer was hit.
       const bar = e.target.closest(".bar");
       if (!bar || closed || !s.pauses.length) return pick(s.id);
-      const rect = bar.getBoundingClientRect();
-      const time = s.start + ((e.clientX - rect.left) * (end - s.start)) / rect.width;
+      const rect = track.getBoundingClientRect();
+      const time = axis.time((e.clientX - rect.left) / rect.width);
       const point = s.pauses.find((p) => p.start <= time && time <= (p.end ?? end));
       pick(s.id, point);
     };
     row.onpointerenter = () => drawLinks(node.links.length ? node : nodes[nodeId]);
-    const name = el("div", "names");
-    if (s.id) name.append(el("span", "guide", prefix + (last ? "└" : "├")));
+    const cell = el("div", "names");
+    if (s.id) {
+      treeDepth = Math.max(treeDepth, prefix.length / 2 + 1);
+      cell.append(el("span", "guide", prefix + (last ? "└" : "├")));
+    }
     function toggleFold(e) {
       e.stopPropagation();
       const fromLabel = e.currentTarget.classList.contains("label");
@@ -589,8 +601,10 @@ function draw() {
       const toggle = button(closed ? "▸" : "▾", "fold", toggleFold);
       toggle.setAttribute("aria-label", (closed ? "展开 " : "收起 ") + s.name);
       toggle.setAttribute("aria-expanded", String(!closed));
-      name.append(toggle);
-    } else name.append(el("span", "leaf"));
+      cell.append(toggle);
+    } else cell.append(el("span", "leaf"));
+    const name = el("div", "call-info");
+    cell.append(name);
     if (s.kind === "callback") {
       name.append(el("span", "task", "↪ CB" + s.callback));
     } else if (s.kind === "slice") {
@@ -610,6 +624,7 @@ function draw() {
     }
     label.title = [
       title,
+      "总耗时 " + duration(end - s.start),
       s.task ? "Task #" + s.task : null,
       s.file ? s.file + ":" + s.line : null,
       s.plugin,
@@ -645,12 +660,9 @@ function draw() {
       badge.setAttribute("aria-label", badge.title);
       name.append(badge);
     }
-    name.append(el("span", "elapsed", duration(end - s.start)));
     const track = el("div", "track");
     const bar = el("div", "bar");
     boundaries.push({ bar, id: s.id, start: s.start, end, closed });
-    bar.style.left = (100 * s.start) / total + "%";
-    bar.style.width = (100 * (end - s.start)) / total + "%";
     const work = paint(bar, node, closed);
     track.title =
       title +
@@ -664,11 +676,7 @@ function draw() {
       duration(work) +
       "\n双击放大该段 · " +
       gestures;
-    track.ondblclick = () =>
-      scale(
-        Math.min(200, Math.max(1, (0.78 * total) / Math.max(1, end - s.start))),
-        (s.start + end) / (2 * total),
-      );
+    track.ondblclick = () => scale((0.78 * total) / Math.max(1, end - s.start), (s.start + end) / 2);
     track.append(bar);
     if (s.id === 0 && current.info.schema >= 3) {
       bar.classList.add("trace-range");
@@ -681,12 +689,12 @@ function draw() {
       ]) {
         if (s[key] == null) continue;
         const mark = el("i", "trace-mark");
-        mark.style.left = (100 * s[key]) / total + "%";
+        onProject(mark, () => place(mark, axis.fraction(s[key])));
         mark.title = title + " · +" + duration(s[key]);
         bar.append(mark);
       }
     }
-    row.append(name, track);
+    row.append(cell, track);
     chart.append(row);
     if (!closed)
       children.forEach((c, i) =>
@@ -697,10 +705,11 @@ function draw() {
   chart.append(svg("svg", { class: "relations", "aria-hidden": "true" }));
   chart.append(el("div", "time-cursor"));
   chart.onpointerleave = () => drawLinks(nodes[nodeId]);
+  panes.setTreeDepth(treeDepth);
   timeline.replaceChildren(chart);
   if (comparison.showTracks && current.agent) eventTracks(current, comparison, true);
-  sizeAxis(chart, base);
-  timeline.scrollTo(...scroll);
+  const left = sizeAxis(chart);
+  timeline.scrollTo(left, scrollTop);
   navigation.update(chart, boundaries, total);
   eventMark();
   drawTicks();
@@ -711,12 +720,21 @@ function draw() {
 // Keep the left edge in event time, independent of the current pixel width.
 let axisViewport = 0,
   leftFraction = 0;
-function sizeAxis(chart, base) {
+function sizeAxis(chart, base, anchor, x = 0) {
   axisViewport = timeline.clientWidth;
-  const width = Math.round(Math.max(100, axisViewport - base) * zoom);
-  chart.style.width = base + width + "px";
-  $("fit").textContent = Math.round(zoom * 100) + "%";
-  return width;
+  base ??= panes.sizeTree(chart, axisViewport);
+  const total = Math.max(1, current.info.duration);
+  anchor ??= axis.time(leftFraction) * (total / axis.total);
+  const { origin, offset, span } = axis;
+  const left = axis.layout(total, Math.max(100, axisViewport - base), zoom, anchor, x);
+  leftFraction = left / axis.width;
+  chart.style.width = base + axis.width + "px";
+  if (origin !== axis.origin || offset !== axis.offset || span !== axis.span) {
+    project(chart);
+    chart.querySelector(".ticks").removeAttribute("data-range");
+  }
+  $("fit").textContent = zoom < 1e9 ? Math.round(zoom * 100) + "%" : zoom.toExponential(3) + "×";
+  return left;
 }
 
 function drawTicks() {
@@ -729,22 +747,41 @@ function drawTicks() {
     Math.abs(timeline.scrollLeft - leftFraction * width) > 0.5
   )
     leftFraction = timeline.scrollLeft / width;
-  const total = Math.max(1, current.info.duration);
-  const divisions = Math.min(total, Math.max(1, Math.floor(width / 100)));
-  // The full ruler can be hundreds of viewports wide when zoomed in.
+  const total = axis.total;
+  // Only generate visible ticks, even when a microsecond spans many screens.
+  const spacing = zoom >= 1e10 ? 170 : zoom >= 1e6 ? 130 : 100;
+  const divisions = Math.max(1, Math.floor(width / spacing));
   const step = width / divisions;
+  const [unit, suffix] = total >= 1e6 ? [1e6, " s"] : total >= 1000 ? [1000, " ms"] : [1, " μs"];
+  // Beyond floating-point precision adjacent tick labels would be identical.
+  // Show a single approximate time at the center of the visible window.
+  if (axis.span / divisions < Number.EPSILON * total * 4) {
+    const center = timeline.scrollLeft + axis.viewport / 2;
+    const time = axis.time(center / width) / unit;
+    const tick = el("span", "", "≈ " + +time.toPrecision(15) + suffix);
+    tick.style.left = center + "px";
+    ticks.replaceChildren(tick);
+    ticks.closest(".chart").style.setProperty("--grid", 100 / divisions + "%");
+    return;
+  }
   const first = Math.max(0, Math.floor(timeline.scrollLeft / step) - 1);
   const last = Math.min(divisions, Math.ceil((timeline.scrollLeft + timeline.clientWidth) / step));
   const range = [divisions, first, last].join("-");
   if (ticks.dataset.range === range) return;
   ticks.dataset.range = range;
   ticks.closest(".chart").style.setProperty("--grid", 100 / divisions + "%");
-  const [unit, suffix] = total >= 1e6 ? [1e6, " s"] : total >= 1000 ? [1000, " ms"] : [1, " μs"];
-  const precision = unit === 1 ? 0 : Math.max(2, Math.ceil(Math.log10((unit * divisions) / total)));
+  const precision = Math.max(
+    unit === 1 ? 0 : 2,
+    Math.ceil(Math.log10((unit * divisions) / axis.span)),
+  );
   const fragment = document.createDocumentFragment();
+  let previous;
   for (let i = first; i <= last; i++) {
-    const time = (i * total) / (divisions * unit);
-    const tick = el("span", "", i ? +time.toFixed(precision) + suffix : "0");
+    const time = axis.time(i / divisions);
+    const label = time === 0 ? "0" : +(time / unit).toFixed(precision) + suffix;
+    if (label === previous) continue;
+    previous = label;
+    const tick = el("span", "", label);
     tick.style.left = (i * 100) / divisions + "%";
     if (i === 0) tick.className = "start";
     if (i === divisions) tick.className = "end";
@@ -755,19 +792,20 @@ function drawTicks() {
 
 function scale(value, center, pointerX) {
   const chart = timeline.querySelector(".chart");
-  if (!chart || !current) return;
+  if (!chart || !current || !Number.isFinite(value)) return;
   const base = chart.querySelector(".names").offsetWidth;
   const x = pointerX ?? (timeline.clientWidth - base) / 2;
-  const width = chart.querySelector(".ticks").getBoundingClientRect().width;
-  const anchor = center ?? (timeline.scrollLeft + x) / width;
-  zoom = Math.min(200, Math.max(1, value));
-  const nextWidth = sizeAxis(chart, base);
-  timeline.scrollLeft = anchor * nextWidth - x;
+  const anchor = center ?? axis.time((timeline.scrollLeft + x) / axis.width);
+  zoom = Math.max(1, value);
+  timeline.scrollLeft = sizeAxis(chart, base, anchor, x);
   drawTicks();
   drawLinks(nodes[nodeId]);
 }
 
-timeline.addEventListener("scroll", drawTicks);
+timeline.addEventListener("scroll", () => {
+  if (timeline.clientWidth === axisViewport && axis.needsShift(timeline.scrollLeft)) scale(zoom);
+  else drawTicks();
+});
 
 function sync(result) {
   const needsRender =
@@ -903,18 +941,18 @@ $("in").onclick = () => scale(zoom * 2);
 $("out").onclick = () => scale(zoom / 2);
 // Resizing a pane changes the scale in pixels, not the rows or the selected
 // boundary. Keep the same time window without rebuilding thousands of spans.
-new ResizeObserver(() => {
+function resizeTimeline() {
   if (!current || !nodes || !timeline.clientWidth) return;
   if (redrawOnRestore) return draw();
   const chart = timeline.querySelector(".chart");
   if (!chart) return draw();
-  const base = treeWidth();
-  chart.style.setProperty("--tree", base + "px");
-  const width = sizeAxis(chart, base);
-  timeline.scrollLeft = leftFraction * width;
+  timeline.scrollLeft = sizeAxis(chart);
   drawTicks();
   drawLinks(nodes[nodeId]);
-}).observe(timeline);
+}
+const timelineObserver = new ResizeObserver(resizeTimeline);
+timelineObserver.observe(timeline);
+timelineObserver.observe($("chart-area"));
 async function poll() {
   if (!document.hidden) await refresh();
   setTimeout(poll, active || running.length ? 1200 : 4000);

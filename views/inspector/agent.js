@@ -1,4 +1,5 @@
 import { el, button, select, duration, labels } from "./ui.js";
+import { axis, onProject, place } from "./axis.js";
 import { groups, asOf, reached } from "./agent-data.js";
 import { reference } from "./history.js";
 
@@ -689,9 +690,8 @@ export function eventTracks(doc, comparison, enabled) {
         });
         b.dataset.event = r.id;
         b.title = dot(tag(r), r.type, fmt(r.at));
-        b.style.left = (100 * r.at) / total + "%";
-        if (r.route === "queue")
-          b.style.width = (100 * ((r.ack ?? r.cancel ?? total) - r.at)) / total + "%";
+        const end = r.route === "queue" ? (r.ack ?? r.cancel ?? total) : null;
+        onProject(b, () => place(b, axis.fraction(r.at), end == null ? null : axis.fraction(end)));
         marks.append(b);
       }
       track.append(marks);
@@ -703,7 +703,10 @@ export function eventTracks(doc, comparison, enabled) {
     comparison.alignLinks();
   }
   const until = view.follow ? (comparison.current?.point?.at ?? 0) : doc.info.duration;
-  tracks.style.setProperty("--until", (100 * until) / Math.max(1, doc.info.duration) + "%");
+  onProject(tracks, () => {
+    const visible = Math.max(0, Math.min(1, axis.fraction(until)));
+    tracks.style.setProperty("--until", 100 * visible + "%");
+  });
   tracks.querySelector(".selected")?.classList.remove("selected");
   if (view.focus != null)
     tracks.querySelector('[data-event="' + view.focus + '"]')?.classList.add("selected");
