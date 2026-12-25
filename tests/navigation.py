@@ -163,6 +163,150 @@ def check(page):
     assert scroll() == [0, top + 20]
 
 
+def check_panes(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    load(page, snapshots=True)
+    loc = page.locator
+    chart = loc("#timeline")
+    panel = loc("#details")
+    separator = loc("#divider")
+    cursor = loc(".time-readout")
+
+    def resize(dx, dy):
+        rect = separator.bounding_box()
+        x = rect["x"] + rect["width"] / 2
+        y = rect["y"] + rect["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + dx, y + dy, steps=4)
+        page.mouse.up()
+
+    def bounds():
+        return chart.bounding_box(), panel.bounding_box()
+
+    def position():
+        return chart.evaluate(
+            "el => [el.scrollLeft/el.querySelector('.ticks').clientWidth,el.scrollTop]"
+        )
+
+    expect(cursor).to_have_text("+0 ms")
+    original, below = bounds()
+    assert original["y"] + original["height"] < below["y"]
+    resize(0, -30)
+    bottom_height = panel.bounding_box()["height"]
+    assert abs(bottom_height - below["height"] - 30) < 2
+    loc('.row[data-id="1"] .bar').click()
+    loc("#pin").click()
+    loc("#in").click()
+    chart.evaluate(
+        "el=>{el.scrollLeft=el.querySelector('.ticks').clientWidth*0.07;el.scrollTop=32}"
+    )
+    expect(cursor).to_have_text("+100 ms")
+    loc("#dock-right").click()
+    expect(separator).to_have_attribute("aria-orientation", "vertical")
+    side, right = bounds()
+    assert side["x"] + side["width"] < right["x"]
+    assert side["height"] > original["height"]
+    resize(-36, 40)
+    assert abs(panel.bounding_box()["width"] - right["width"] - 36) < 2
+    separator.press("ArrowLeft")
+    side_width = panel.bounding_box()["width"]
+    assert abs(side_width - right["width"] - 61) < 2
+    expect(cursor).to_have_text("+100 ms")
+    expect(loc("#unpin")).to_contain_text("+100 ms")
+    loc("#dock-bottom").click()
+    expect(separator).to_have_attribute("aria-orientation", "horizontal")
+    assert abs(panel.bounding_box()["height"] - bottom_height) < 2
+    separator.press("ArrowDown")
+    assert abs(panel.bounding_box()["height"] - bottom_height + 25) < 2
+    loc("#dock-right").click()
+    assert abs(panel.bounding_box()["width"] - side_width) < 2
+    loc("#maximize").click()
+    expect(chart).to_be_hidden()
+    loc("#maximize").click()
+    expect(chart).to_be_visible()
+    assert abs(panel.bounding_box()["width"] - side_width) < 2
+    loc("#toggle-details").click()
+    expect(panel).to_be_hidden()
+    expect(separator).to_be_hidden()
+    assert chart.bounding_box()["width"] == original["width"]
+    loc("#toggle-list").click()
+    expect(loc("aside")).to_be_hidden()
+    expect(loc("#toggle-list")).to_have_attribute("aria-expanded", "false")
+    assert chart.bounding_box()["width"] > original["width"] + 200
+    assert chart.bounding_box()["height"] > original["height"] + 200
+    expect(loc("#fit")).to_have_text("200%")
+    expect(cursor).to_have_text("+100 ms")
+    x, y = position()
+    assert abs(x - 0.07) < 0.005 and y == 32, (x, y)
+    loc('.row[data-id="2"] .bar').click()
+    expect(panel).to_be_hidden()
+    loc("#toggle-details").click()
+    expect(loc("#node")).to_have_text("Test.call2")
+    expect(loc("#dock-right")).to_have_attribute("aria-pressed", "true")
+    loc("#toggle-details").click()
+    page.reload()
+    expect(cursor).to_have_text("+0 ms")
+    expect(loc("aside")).to_be_hidden()
+    expect(panel).to_be_hidden()
+    loc("#toggle-details").click()
+    loc("#toggle-list").click()
+    assert abs(panel.bounding_box()["width"] - side_width) < 2
+    page.set_viewport_size({"width": 900, "height": 740})
+    expect(loc("#dock-right")).to_be_disabled()
+    expect(loc("#dock-bottom")).to_have_attribute("aria-pressed", "true")
+    loc("#toggle-list").click()
+    expect(loc("#dock-right")).to_have_attribute("aria-pressed", "true")
+    loc("#maximize").click()
+    loc("#toggle-details").click()
+    expect(panel).to_be_hidden()
+    expect(chart).to_be_visible()
+    loc("#dock-bottom").click()
+    expect(panel).to_be_visible()
+    expect(separator).to_have_attribute("aria-orientation", "horizontal")
+    assert not errors, errors
+
+
+def check_embedded_panes(page):
+    """AstrBot embeds plugin pages without allow-same-origin or localStorage."""
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+    def route(request):
+        name = Path(urlsplit(request.request.url).path).name
+        if name == "host":
+            request.fulfill(
+                content_type="text/html",
+                body=(
+                    '<iframe sandbox="allow-scripts allow-forms allow-downloads" '
+                    'width="1350" height="830" src="https://test.invalid/index.html"></iframe>'
+                ),
+            )
+        else:
+            request.fulfill(
+                path=VIEW / name, headers={"Access-Control-Allow-Origin": "*"}
+            )
+
+    page.route("https://test.invalid/*", route)
+    page.add_init_script(BRIDGE + SNAPSHOTS)
+    page.goto("https://test.invalid/host")
+    loc = page.frame_locator("iframe").locator
+    loc("#dock-right").click()
+    loc("#toggle-details").click()
+    loc("#toggle-list").click()
+    expect(loc("#timeline")).to_be_visible()
+    expect(loc("#details")).to_be_hidden()
+    expect(loc("#event-list")).to_be_hidden()
+    loc("#toggle-list").click()
+    loc(".event-card").last.click()
+    expect(loc("#subject")).to_have_text("another")
+    expect(loc("#details")).to_be_hidden()
+    loc("#toggle-details").click()
+    expect(loc("#dock-right")).to_have_attribute("aria-pressed", "true")
+    assert not errors, errors
+
+
 def check_comparison(page):
     load(page, snapshots=True)
     page.locator("#tabs button", has_text="对象树").click()
@@ -501,6 +645,8 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         check(browser.new_page(viewport={"width": 1280, "height": 800}))
+        check_panes(browser.new_page(viewport={"width": 1440, "height": 900}))
+        check_embedded_panes(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_comparison(browser.new_page(viewport={"width": 1280, "height": 800}))
         if path := os.environ.get("INSPECTOR_TEST_DOCS"):
             check_execution_tree(
@@ -517,4 +663,4 @@ if __name__ == "__main__":
                 browser.new_page(viewport={"width": 1440, "height": 900}), path
             )
         browser.close()
-    print("Timeline navigation and snapshot comparison passed.")
+    print("Timeline navigation, pane layouts and snapshot comparison passed.")

@@ -15,6 +15,20 @@
         <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <h1>事件追踪</h1>
       </div>
+      <button
+        id="toggle-list"
+        class="pane-button"
+        aria-controls="event-list"
+        aria-expanded="true"
+        title="收起消息列表"
+      >
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="2" y="3" width="16" height="14" rx="2" />
+          <path d="M7.5 3v14" />
+          <path class="list-arrow" d="m14 7.5-2.5 2.5 2.5 2.5" />
+        </svg>
+        <span>消息列表</span>
+      </button>
       <span id="status" role="status">连接中</span>
       <div class="spacer"></div>
       <select id="mode" aria-label="采集内容" title="切换后对新事件生效">
@@ -30,7 +44,7 @@
     </header>
     <div id="warning" role="alert" hidden></div>
     <main>
-      <aside>
+      <aside id="event-list">
         <div class="filters">
           <div class="line">
             <h2>消息事件 <span id="count"></span></h2>
@@ -76,7 +90,50 @@
         </section>
         <section id="trace" hidden>
           <div class="summary">
-            <div class="line"><strong id="subject"></strong><span id="total"></span></div>
+            <div class="line">
+              <strong id="subject"></strong><span id="total"></span>
+              <div class="pane-controls" role="group" aria-label="详情面板布局">
+                <div class="dock-options">
+                  <button
+                    id="dock-bottom"
+                    class="pane-button"
+                    title="详情停靠在底部 · 上下布局"
+                    aria-label="上下布局"
+                    aria-controls="details"
+                    aria-pressed="true"
+                  >
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <rect x="2" y="3" width="16" height="14" rx="2" />
+                      <path class="dock-fill" d="M2 11.5h16V17H2z" />
+                      <path d="M2 11.5h16" />
+                    </svg>
+                  </button>
+                  <button
+                    id="dock-right"
+                    class="pane-button"
+                    title="详情停靠在右侧 · 左右布局"
+                    aria-label="左右布局"
+                    aria-controls="details"
+                    aria-pressed="false"
+                  >
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <rect x="2" y="3" width="16" height="14" rx="2" />
+                      <path class="dock-fill" d="M12 3h6v14h-6z" />
+                      <path d="M12 3v14" />
+                    </svg>
+                  </button>
+                </div>
+                <button
+                  id="toggle-details"
+                  class="pane-button"
+                  aria-controls="details"
+                  aria-expanded="true"
+                >
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5" /></svg>
+                  <span>收起详情</span>
+                </button>
+              </div>
+            </div>
             <div id="meta"></div>
           </div>
           <div class="toolbar">
@@ -141,6 +198,7 @@
             id="divider"
             tabindex="0"
             role="separator"
+            aria-controls="details"
             aria-label="调整详情高度"
             aria-orientation="horizontal"
           ></div>

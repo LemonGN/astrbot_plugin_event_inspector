@@ -1,5 +1,6 @@
 import { eventTracks } from "./agent.js";
 import { explorer } from "./objects.js";
+import { setupPanes } from "./panes.js";
 import { setupSettings } from "./settings.js";
 import { pointOf } from "./history.js";
 import { $, el, button, labels, stamp, duration, relations } from "./ui.js";
@@ -61,6 +62,8 @@ const navigation = bindNavigation(
     if (comparing(comparison)) renderDetails();
   },
 );
+
+const panes = setupPanes(navigation);
 
 function eventMark() {
   const cursor = timeline.querySelector(".time-cursor");
@@ -268,7 +271,7 @@ comparison.openRecord = (key, span) => {
 function choose(key, span) {
   destination = span;
   if (selected === key && current) return;
-  if ($("trace").classList.contains("maximized")) $("maximize").click();
+  panes.restore();
   selected = key;
   current = null;
   collapsed.clear();
@@ -352,6 +355,7 @@ async function loadDetail(key) {
         : info.schema === 2
           ? "旧记录 · 任务独立分组"
           : "旧记录 · 执行区间按耗时推算";
+    if (first) panes.layout();
     if (first && destination != null) openTab("子代理");
     redrawTree();
     if (first && destination != null) {
@@ -404,7 +408,7 @@ function jump(id, at) {
     if (nodes[id].span.internal) $("functions").checked = true;
     if (nodes[id].span.helper) $("helpers").checked = true;
   }
-  if ($("trace").classList.contains("maximized")) $("maximize").click();
+  panes.restore();
   redrawTree(id, true);
   const row = nodes[id].row;
   if (!row) return;
@@ -510,13 +514,20 @@ function paint(bar, node, closed) {
   return lengthOf(blocks.active);
 }
 
+function treeWidth() {
+  return Math.min(432, Math.max(158, Math.round(timeline.clientWidth * 0.47)));
+}
+
+let redrawOnRestore = false;
 function draw() {
-  if (!current || !nodes || !timeline.clientWidth) return;
+  if (!current || !nodes) return;
+  redrawOnRestore = !timeline.clientWidth;
+  if (redrawOnRestore) return;
   const scroll = [timeline.scrollLeft, timeline.scrollTop];
   const total = Math.max(1, current.info.duration);
   const chart = el("div", "chart");
   const boundaries = [];
-  const base = Math.min(432, Math.max(158, Math.round(timeline.clientWidth * 0.47)));
+  const base = treeWidth();
   chart.style.setProperty("--tree", base + "px");
   const ruler = el("div", "ruler");
   const col = el("div", "names");
@@ -624,6 +635,7 @@ function draw() {
     if (node.links.length) {
       const badge = button("↗", "link relation-link", (e) => {
         e.stopPropagation();
+        panes.reveal();
         pick(s.id);
         $("tabs").firstElementChild.click();
       });
@@ -695,8 +707,13 @@ function draw() {
   drawLinks(nodes[nodeId]);
 }
 
+// Expanding the viewport can clamp scrollLeft before ResizeObserver runs.
+// Keep the left edge in event time, independent of the current pixel width.
+let axisViewport = 0,
+  leftFraction = 0;
 function sizeAxis(chart, base) {
-  const width = Math.round(Math.max(100, timeline.clientWidth - base) * zoom);
+  axisViewport = timeline.clientWidth;
+  const width = Math.round(Math.max(100, axisViewport - base) * zoom);
   chart.style.width = base + width + "px";
   $("fit").textContent = Math.round(zoom * 100) + "%";
   return width;
@@ -707,6 +724,11 @@ function drawTicks() {
   if (!current || !ticks || !ticks.clientWidth) return;
   ticks.closest(".chart").style.setProperty("--watch-scroll", timeline.scrollLeft + "px");
   const width = ticks.clientWidth;
+  if (
+    timeline.clientWidth === axisViewport &&
+    Math.abs(timeline.scrollLeft - leftFraction * width) > 0.5
+  )
+    leftFraction = timeline.scrollLeft / width;
   const total = Math.max(1, current.info.duration);
   const divisions = Math.min(total, Math.max(1, Math.floor(width / 100)));
   // The full ruler can be hundreds of viewports wide when zoomed in.
@@ -879,31 +901,20 @@ $("collapse").onclick = () => {
 $("fit").onclick = () => scale(1, 0, 0);
 $("in").onclick = () => scale(zoom * 2);
 $("out").onclick = () => scale(zoom / 2);
-$("maximize").onclick = () => {
-  const large = !$("trace").classList.contains("maximized");
-  navigation.maximize(large);
-  $("trace").classList.toggle("maximized", large);
-  const controls = $("pin").parentElement;
-  const anchor = large ? $("maximize") : $("out").parentElement;
-  anchor.before(controls);
-  $("maximize").textContent = large ? "还原面板" : "放大面板";
-};
-function resize(height) {
-  $("trace").style.setProperty(
-    "--detail",
-    Math.max(150, Math.min($("trace").clientHeight - 220, height)) + "px",
-  );
-}
-$("divider").onpointerdown = (e) => $("divider").setPointerCapture(e.pointerId);
-$("divider").onpointermove = (e) => {
-  if ($("divider").hasPointerCapture(e.pointerId))
-    resize($("trace").getBoundingClientRect().bottom - e.clientY);
-};
-$("divider").onkeydown = (e) => {
-  if (["ArrowUp", "ArrowDown"].includes(e.key))
-    resize($("details").clientHeight + (e.key === "ArrowUp" ? 25 : -25));
-};
-new ResizeObserver(draw).observe(timeline);
+// Resizing a pane changes the scale in pixels, not the rows or the selected
+// boundary. Keep the same time window without rebuilding thousands of spans.
+new ResizeObserver(() => {
+  if (!current || !nodes || !timeline.clientWidth) return;
+  if (redrawOnRestore) return draw();
+  const chart = timeline.querySelector(".chart");
+  if (!chart) return draw();
+  const base = treeWidth();
+  chart.style.setProperty("--tree", base + "px");
+  const width = sizeAxis(chart, base);
+  timeline.scrollLeft = leftFraction * width;
+  drawTicks();
+  drawLinks(nodes[nodeId]);
+}).observe(timeline);
 async function poll() {
   if (!document.hidden) await refresh();
   setTimeout(poll, active || running.length ? 1200 : 4000);
