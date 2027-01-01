@@ -1,11 +1,8 @@
 """One event's immutable snapshots and monotonic, relative execution intervals."""
 
 import asyncio
-import hashlib
-import json
 import time
 import uuid
-from itertools import islice
 
 from astrbot.core.agent.events import (
     RequestFinished,
@@ -22,6 +19,7 @@ from .capabilities import Capabilities
 from .execution import Execution
 from .objects import MISSING, Objects
 from .snapshots import clean
+from .storage import Pool, expand_pool
 
 
 class Trace:
@@ -39,6 +37,7 @@ class Trace:
         self.opt = policy.options
         self.objects = Objects(self)
         self.omissions = {}
+        self.omitted_contents = {}
         sender = getattr(event.message_obj, "sender", None)
         self.info = {
             "schema": 3,
@@ -65,12 +64,10 @@ class Trace:
             if type(event.message_str) is str and event.message_str:
                 self.objects.secrets.add(event.message_str)
         self.spans = []
-        self.pool = ["<已达到单事件快照上限>"]
-        self.hashes = {}
-        self.bytes = 0
-        self.limited = False
+        self.data = Pool(policy.limit)
         self.finished = False
         self.snapshot_us = 0
+        self.snapshot_ranges = []
         self.requests = {}
         self.steps = {}
         self.operations = {}
@@ -107,31 +104,23 @@ class Trace:
                 }
             )
         else:
-            self.limited = True
+            self.omit("事件标记数量")
 
     def now(self):
         return (time.perf_counter_ns() - self.epoch) // 1000
 
-    def omit(self, reason):
+    def omit(self, reason, fingerprint=None):
         self.omissions[reason] = self.omissions.get(reason, 0) + 1
-        self.limited = True
+        if fingerprint is not None:
+            self.omitted_contents.setdefault(reason, set()).add(fingerprint)
 
-    def save(self, value):
-        """Intern already detached JSON values within this trace."""
+    def interrupt(self, reason):
+        self.info["earlyStop"] = self.root["reason"] = reason
+
+    def save(self, value, *, oid=None, priority=False):
         if self.mode == "basic":
             return None
-        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-        digest = hashlib.sha256(raw).digest()
-        if digest in self.hashes:
-            return self.hashes[digest]
-        if self.bytes + len(raw) > self.policy.limit:
-            self.omit("快照字节")
-            return 0
-        self.bytes += len(raw)
-        ref = len(self.pool)
-        self.pool.append(value)
-        self.hashes[digest] = ref
-        return ref
+        return self.data.put(value, oid, priority, on_overflow=self.omit)
 
     def begin(
         self,
@@ -145,9 +134,7 @@ class Trace:
         frame=None,
         **attrs,
     ):
-        # Reserve room for business boundaries and cleanup even under heavy traffic.
-        if self.finished or len(self.spans) >= (8000 if kind == "function" else 8600):
-            self.omit("调用数量")
+        if self.finished:
             return None
         span = {
             "id": len(self.spans),
@@ -165,14 +152,20 @@ class Trace:
             "before": None,
             "after": None,
         }
+        span["snapshot"] = self.policy.sampling(
+            span,
+            frame,
+            bool(frame and self.agent and frame.f_code in self.agent.handlers),
+        )
         self.objects.sample(span, "in", frame, args=args)
         if (
             args
+            and self.objects.captures(span)
             and "arguments" in self.opt
             and not span.get("restricted")
             and not span.get("sensitive")
         ):
-            span["args"] = self.save(self.objects.copy(args, inline=True))
+            span["args"] = self.save(self.objects.copy(args))
         if start is None:
             span["start"] = self.now()
         if parent is not None and not detached:
@@ -206,10 +199,12 @@ class Trace:
             self.requests[id(value)] = span["id"]
             span["requestAt"] = span["end"] or self.now()
         option = "yields" if kind == "yield" else "returns"
-        if option not in self.opt:
+        if option not in self.opt or not self.objects.captures(span):
             return
+        if span.get("snapshot") == "candidate":
+            self.objects.promote(span, "yield")
         if len(span["outputs"]) >= 100:
-            self.limited = True
+            self.omit("单次调用产出数量")
             return
         span["outputs"].append(
             {
@@ -222,7 +217,11 @@ class Trace:
                     else {"$state": "未采集"}
                     if span.get("restricted")
                     else self.objects.copy(
-                        value, category="tools" if span.get("kind") == "tool" else None
+                        value,
+                        category="tools" if span.get("kind") == "tool" else None,
+                        field="base64"
+                        if span.get("name", "").split(".")[-1] == "to_base64"
+                        else None,
                     )
                 ),
             }
@@ -232,12 +231,6 @@ class Trace:
         if self.finished:
             return
         span["yields"] = span.get("yields", 0) + 1
-        light = span["kind"] in ("runner", "step", "helper", "producer", "llm", "tool")
-        if not self.execution.remaining or len(span["pauses"]) >= (
-            4096 if light else 100
-        ):
-            self.limited = True
-            return
         self.output(span, value, "yield")
         point = {"start": self.now(), "end": None}
         span["pauses"].append(point)
@@ -250,6 +243,7 @@ class Trace:
     def checkpoint(self, runner_span, runner, label):
         if self.mode != "full" or self.finished:
             return
+        self.objects.select_turn(runner_span)
         runner_span.setdefault("checkpoints", []).append(
             dict(
                 label=label,
@@ -259,14 +253,17 @@ class Trace:
         )
 
     def message_snapshot(self, messages):
-        if len(messages) > 512:
-            self.limited = True
+        self.objects.history.prefix.pop(id(messages), None)
+        visible, count = self.objects.history.filter(messages)
+        if len(visible) > 512:
+            self.omit("本轮消息数量")
         return {
             "messages": [
-                self.save(self.objects.copy(m, inline=True, category="body"))
-                for m in islice(reversed(messages), 512)
-            ][::-1],
-            "omitted": max(0, len(messages) - 512),
+                self.save(self.objects.copy(m, category="body", current=True))
+                for m in visible[-512:]
+            ],
+            "omitted": max(0, len(visible) - 512),
+            "historyOmitted": count,
         }
 
     def payload(self, step, value):
@@ -288,7 +285,7 @@ class Trace:
         if isinstance(value, (RequestStarted, ToolStarted, ToolRejected)):
             label = value.model if kind == "llm" else value.name
             if sum(self.counts.values()) >= 600:
-                self.limited = True
+                self.omit("模型与工具操作数量")
                 return
             self.counts[kind] += 1
             at = self.now()
@@ -342,7 +339,7 @@ class Trace:
             state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "closed"
         elif exc is not None:
             state = "error"
-            if "errors" not in self.opt:
+            if "errors" not in self.opt or not self.objects.captures(span):
                 pass
             elif span["kind"] == "function" or not self.policy.unrestricted:
                 span["error"] = type(exc).__name__
@@ -366,7 +363,12 @@ class Trace:
             and len(self.objects.secrets) < 128
         ):
             self.objects.secrets.add(result)
-        if not span.get("cutoff"):
+        self.objects.select_turn(span, frame)
+        if span.get("cutoff"):
+            self.objects.drop(span)
+            if span["snapshot"] == "candidate":
+                span["snapshot"] = "incomplete"
+        else:
             self.observe_agent("end", span, frame, result, exc)
             self.objects.sample(span, "out", frame, result)
         if result is not MISSING and exc is None and not span.get("generator"):
@@ -387,6 +389,8 @@ class Trace:
                 self.end(span, state="closed" if state == "ok" else state)
         self.root.pop("prior", None)
         self.end(self.root, exc, state)
+        if self.snapshot_ranges:
+            self.root["end"] = max(self.root["end"], self.snapshot_ranges[-1]["end"])
         if self.agent:
             self.agent.close()
         if self.capabilities:
@@ -394,7 +398,7 @@ class Trace:
         self.objects.clear()
         self.finished = True
         self.event = None
-        self.hashes.clear()
+        self.data.close()
         if self.timeout:
             self.timeout.cancel()
             self.timeout = None
@@ -417,11 +421,16 @@ class Trace:
             **self.info,
             "duration": self.root["end"] if self.finished else self.now(),
             "state": state,
-            "limited": self.limited,
+            "limited": bool(self.omissions or self.info.get("earlyStop")),
             "omissions": dict(self.omissions),
-            "snapshotBytes": self.bytes,
+            "distinctOmissions": {
+                reason: len(values) for reason, values in self.omitted_contents.items()
+            },
+            "snapshotBytes": self.data.size,
             "objectCount": len(self.objects.catalog),
             "snapshotUs": self.snapshot_us,
+            "sampledEdges": self.objects.measured,
+            "retainedEdges": self.objects.retained,
             "phase": "finishing" if self.closing and not self.finished else None,
             "probeErrors": self.failures,
             "spanCount": len(self.spans) - 1,
@@ -447,9 +456,10 @@ class Trace:
             "tools": self.counts["tool"],
         }
 
-    def export(self):
+    def export(self, packed=False):
         return {
             "info": self.summary(),
+            "snapshotRanges": self.snapshot_ranges,
             **({"agent": self.agent.export()} if self.agent else {}),
             **(
                 {"capabilities": self.capabilities.export()}
@@ -459,7 +469,8 @@ class Trace:
             "policy": self.policy.record(),
             "objects": self.objects.catalog,
             "spans": self.spans,
-            "pool": self.pool,
+            "pool": self.data.records if packed else expand_pool(self.data.records),
+            **({"poolCodec": 1} if packed else {}),
             "links": self.execution.links,
             "markers": self.markers,
         }

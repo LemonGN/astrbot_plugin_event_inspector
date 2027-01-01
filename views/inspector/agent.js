@@ -91,7 +91,7 @@ export function showAgent(doc, span, panel, tab, comparison, redraw, tree, openT
     },
   );
   const top = line(box, selectGroup);
-  if (!doc.info.monitoring || !doc.policy?.options.includes("core"))
+  if (!doc.info.monitoring || (!doc.policy?.scope && !doc.policy?.options.includes("core")))
     box.append(el("p", "muted", "本次未监控框架内部函数，部分队列交付和上下文处理信息不可用。"));
   const jump = (id, text) => {
     const s = doc.spans[id];
@@ -111,6 +111,8 @@ export function showAgent(doc, span, panel, tab, comparison, redraw, tree, openT
   const messages = (box, title, point) => {
     if (!point) return;
     const items = point.messages.map((ref) => doc.pool[ref]);
+    if (point.historyOmitted)
+      box.append(el("small", "muted", title + " · 已省略 " + point.historyOmitted + " 条历史"));
     if (point.omitted)
       box.append(el("small", "muted", title + " · 省略前 " + point.omitted + " 条"));
     box.append(tree(title, items, 1));
@@ -168,7 +170,12 @@ export function showAgent(doc, span, panel, tab, comparison, redraw, tree, openT
     const metrics = doc.pool[turn.metrics],
       usage = doc.pool[turn.usage]?.tokens;
     if (Number.isFinite(metrics?.first_token_ms))
-      top.append(chip("首 Token", duration(metrics.first_token_ms * 1000)));
+      top.append(
+        chip(
+          doc.clock ? "首 Token（原始指标）" : "首 Token",
+          duration(metrics.first_token_ms * 1000),
+        ),
+      );
     if (usage?.input_tokens != null || usage?.output_tokens != null)
       top.append(
         chip("Tokens", (usage.input_tokens ?? "–") + " ↑ " + (usage.output_tokens ?? "–") + " ↓"),
@@ -306,7 +313,8 @@ export function showAgent(doc, span, panel, tab, comparison, redraw, tree, openT
       jump(m.span, "请求记录"),
       jump(m.providerSpan, m.streaming ? "text_chat_stream" : "text_chat"),
       chip("", status(m.status), m.status),
-      m.duration != null && el("span", "muted", duration(m.duration * 1000)),
+      m.duration != null &&
+        el("span", "muted", (doc.clock ? "原始指标 " : "") + duration(m.duration * 1000)),
     );
     eventLinks(head, m);
     if (m.request_id) item.append(el("code", "muted", "request_id " + m.request_id));
@@ -698,8 +706,11 @@ export function eventTracks(doc, comparison, enabled) {
       row.append(name, track);
       tracks.append(row);
     }
-    if (tracks.children.length) strip.prepend(tracks);
-    else if (!strip.children.length) strip.remove();
+    if (tracks.children.length) {
+      const pinned = strip.querySelector(".cost-row") ?? strip.querySelector(".task-row");
+      if (pinned) pinned.after(tracks);
+      else strip.prepend(tracks);
+    } else if (!strip.children.length) strip.remove();
     comparison.alignLinks();
   }
   const until = view.follow ? (comparison.current?.point?.at ?? 0) : doc.info.duration;

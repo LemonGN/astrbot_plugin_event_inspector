@@ -52,6 +52,54 @@ window.AstrBotPluginView.apiGet = async path => path === "state" ?
 """
 
 
+BOOKMARK_API = """
+{
+  const api = window.AstrBotPluginView;
+  const get = api.apiGet, post = api.apiPost;
+  api.apiGet = async (path, ...args) => {
+    const result = await get(path, ...args);
+    if (path === "state") return {...result, preferences:JSON.parse(sessionStorage.getItem("prefs") || "{}")};
+    if (!path.startsWith("event/")) return result;
+    return {...result, bookmarks: JSON.parse(sessionStorage.getItem(path) || "[]")};
+  };
+  api.apiPost = async (path, body) => {
+    if (path === "preferences") {
+      const saved = JSON.parse(sessionStorage.getItem("prefs") || "{}");
+      sessionStorage.setItem("prefs", JSON.stringify({...saved, ...body}));
+      return {saved:true};
+    }
+    if (path !== "bookmark") return post(path, body);
+    const key = "event/" + body.event;
+    const doc = await api.apiGet(key);
+    const {span, edge, name} = body;
+    const s = doc.spans[span];
+    const marks = doc.bookmarks.filter(m => m.span !== span || m.edge !== edge);
+    if (body.action !== "delete")
+      marks.push({span, edge, name, at:s[edge], seq:s[edge === "start" ? "in" : "out"]?.seq});
+    marks.sort((a,b) => a.at - b.at);
+    sessionStorage.setItem(key, JSON.stringify(marks));
+    return {bookmarks:marks};
+  };
+}
+"""
+
+
+def add_mark(page, name=None):
+    page.locator("#add-bookmark").click()
+    field = page.locator("#bookmark-name")
+    if name:
+        field.fill(name)
+    field.press("Enter")
+    expect(page.locator("#bookmark-dialog")).not_to_be_visible()
+
+
+def compare_from_here(page):
+    add_mark(page)
+    page.locator("#bookmark-base").select_option(
+        index=page.locator("#bookmark-base option").count() - 1
+    )
+
+
 def load(page, snapshots=False, extra=""):
     page.route(
         "https://test.invalid/*",
@@ -59,7 +107,9 @@ def load(page, snapshots=False, extra=""):
             path=VIEW / Path(urlsplit(route.request.url).path).name
         ),
     )
-    page.add_init_script(BRIDGE + (SNAPSHOTS if snapshots else "") + extra)
+    page.add_init_script(
+        BRIDGE + (SNAPSHOTS if snapshots else "") + extra + BOOKMARK_API
+    )
     page.goto("https://test.invalid/index.html")
 
 
@@ -89,22 +139,44 @@ def check(page):
     drag("left", (x(200), y + 80), (x(453), y + 80))
     expect(readout).to_have_text("+400 ms")  # Hidden helper.
     expect(picked).to_have_attribute("data-id", "0")
+    # Whitespace after the name selects the row without folding the branch.
+    names = page.locator('.row[data-id="1"] .names').bounding_box()
+    mouse.click(names["x"] + names["width"] - 20, names["y"] + names["height"] / 2)
+    expect(picked).to_have_attribute("data-id", "1")
+    expect(child).to_be_visible()
+    expect(readout).to_have_text("+400 ms")
     label.click()
+    expect(label).to_have_attribute("aria-expanded", "false")
     expect(child).to_have_count(0)
     expect(picked).to_have_attribute("data-id", "1")
     expect(readout).to_have_text("+650 ms")
     mouse.click(x(105), y)
-    expect(readout).to_have_text("+0 ms")  # Folded row.
+    expect(readout).to_have_text("+100 ms")
+    # A collapsed parent keeps both endpoints. Its hidden child at 200–400
+    # cannot capture the cursor until the parent is expanded again.
+    drag("left", (x(100), y), (x(846), y))
+    expect(readout).to_have_text("+850 ms")
+    drag("left", (x(850), y), (x(201), y))
+    expect(readout).to_have_text("+100 ms")
+    label.dblclick()
+    expect(page.locator("#fit")).to_have_text("104%")
+    expect(readout).to_have_text("+100 ms")
+    expect(label).to_have_attribute("aria-expanded", "false")
+    page.locator("#fit").click()
     label.click()
+    expect(label).to_have_attribute("aria-expanded", "true")
     expect(child).to_be_visible()
+    expect(readout).to_have_text("+100 ms")
     child.locator(".label").click()
     expect(picked).to_have_attribute("data-id", "2")
+    expect(child).to_be_visible()
+    expect(page.locator("#fit")).to_have_text("100%")
     bar = page.locator('.row[data-id="1"] .bar').bounding_box()
     mouse.click(x(778), bar["y"] + bar["height"] / 2)
     expect(picked).to_have_attribute("data-id", "1")
     expect(child).to_be_visible()
     expect(readout).to_have_text("+100 ms")
-    expect(page.locator("#pin")).to_be_disabled()
+    expect(page.locator("#add-bookmark")).to_be_enabled()
     page.keyboard.press("ArrowRight")
     expect(readout).to_have_text("+200 ms")
 
@@ -163,6 +235,99 @@ def check(page):
     assert scroll() == [0, top + 20]
 
 
+def check_cursor(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    load(
+        page,
+        extra="""
+        info.schema = 3;
+        Object.assign(spans[1], {task:1, taskRoot:true, active:[[100000,200000]]});
+    """,
+    )
+    loc = page.locator
+    view, readout = loc("#timeline"), loc(".time-readout")
+    expect(loc(".task-row")).to_be_visible()
+    loc("#in").click()
+    loc("#in").click()
+    expect(loc("#fit")).to_have_text("400%")
+    expect(readout).to_have_text("+0 ms")
+    expect(loc(".chart.marked")).to_have_count(0)
+    for ms in (100, 200, 400, 650, 700, 750, 850, 920, 960):
+        page.keyboard.press("ArrowRight")
+        expect(readout).to_have_text(f"+{ms} ms")
+        expect(loc(".chart.marked")).to_have_count(1)
+    expect(loc('.row[data-id="25"]')).to_be_in_viewport()
+    page.keyboard.press("ArrowLeft")
+    expect(readout).to_have_text("+920 ms")
+    expect(loc("#fit")).to_have_text("400%")
+    view.evaluate(
+        "v => {v.scrollLeft = (v.scrollWidth-v.clientWidth)/2; v.scrollTop=0}"
+    )
+    expect(loc(".chart.marked")).to_have_count(0)
+    left, right, y = view.evaluate("""v => [
+        v.querySelector('.names').getBoundingClientRect().right,
+        v.getBoundingClientRect().left + v.clientWidth,
+        v.querySelector('.ticks').getBoundingClientRect().top + 10]""")
+    mouse = page.mouse
+    mouse.move((left + right) / 2, y)
+    mouse.down()
+    for direction, edge in [(1, right), (-1, left)]:
+        start = view.evaluate("v => v.scrollLeft")
+        mouse.move(edge + direction * 35, y, steps=3)
+        for distance in (20, 55):
+            page.wait_for_function(
+                """([x, d, n]) => (document.querySelector('#timeline').scrollLeft-x)*d > n""",
+                arg=[start, direction, distance],
+            )
+            cursor = loc(
+                ".time-cursor"
+            ).evaluate("""el =>
+                el.getBoundingClientRect().left + parseFloat(getComputedStyle(el, '::before').left) + 1""")
+            assert abs(cursor - edge) < 3, (cursor, edge)
+    mouse.up()
+    expect(readout).to_have_text("+400 ms")
+    expect(loc(".chart.marked")).to_have_count(1)
+    stopped = view.evaluate("v => v.scrollLeft")
+    page.wait_for_timeout(80)
+    assert view.evaluate("v => v.scrollLeft") == stopped
+    loc("#fit").click()
+    loc('.row[data-id="1"] .fold').click()
+    mouse.click(left + 2, y)
+    expect(readout).to_have_text("+0 ms")
+    for ms in (100, 650, 700, 750, 850):
+        page.keyboard.press("ArrowRight")
+        expect(readout).to_have_text(f"+{ms} ms")
+    for ms in (750, 700, 650, 100):
+        page.keyboard.press("ArrowLeft")
+        expect(readout).to_have_text(f"+{ms} ms")
+    loc('.row[data-id="1"] .fold').click()
+    expect(readout).to_have_text("+100 ms")
+    loc('.row[data-id="1"] .fold').click()
+    expect(readout).to_have_text("+100 ms")
+    loc("#in").click()
+    # A stationary pointer outside keeps scrolling until it hits the trace end.
+    mouse.move((left + right) / 2, y)
+    mouse.down()
+    mouse.move(right + 40, y)
+    page.wait_for_function("""() => {
+        const v = document.querySelector('#timeline');
+        return v.scrollLeft + v.clientWidth === v.scrollWidth;
+    }""")
+    expect(readout).to_have_text("+1000 ms")
+    mouse.move(left - 40, y)
+    page.wait_for_function("document.querySelector('#timeline').scrollLeft === 0")
+    expect(readout).to_have_text("+0 ms")
+    mouse.move(right + 40, y)
+    page.wait_for_function("document.querySelector('#timeline').scrollLeft > 25")
+    mouse.move((left + right) / 2, y)
+    stopped = view.evaluate("v => v.scrollLeft")
+    page.wait_for_timeout(80)
+    assert view.evaluate("v => v.scrollLeft") == stopped
+    mouse.up()
+    assert not errors, errors
+
+
 def check_deep_zoom(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -174,12 +339,16 @@ def check_deep_zoom(page):
     view = loc("#timeline")
     expect(bar).to_be_visible()
     viewport = loc(".ticks").bounding_box()["width"]
+    loc('.row[data-id="2"] .label').dblclick()
+    expect(fit).to_have_text("78000000%")
+    expect(loc(".time-readout")).to_have_text("+200 ms")
+    fit.click()
     bar.dblclick()
     expect(fit).to_have_text("78000000%")
     expect(loc(".time-readout")).to_have_text("+200 ms")
     box = bar.bounding_box()
     assert abs(box["width"] - viewport * 0.78) < 1
-    loc("#pin").click()
+    compare_from_here(page)
     page.keyboard.press("ArrowRight")
     expect(loc(".time-readout")).to_have_text("+200.001 ms")
     # Check actual geometry, not just the zoom readout.
@@ -202,7 +371,7 @@ def check_deep_zoom(page):
     assert abs(bar.bounding_box()["width"] - 4 * box["width"]) < 1
     resize_pane(page, loc("#tree-divider"), -40)
     assert abs(bar.bounding_box()["width"] - (viewport + 40) * 3.12) < 1
-    expect(loc("#unpin")).to_contain_text("+200 ms")
+    expect(loc("#bookmark-base option:checked")).to_contain_text("+200 ms")
     # The scroll surface moves down the event as we approach its edge.
     for _ in range(2):
         view.evaluate("el => el.scrollLeft = el.scrollWidth")
@@ -211,6 +380,15 @@ def check_deep_zoom(page):
             return view.scrollLeft + view.clientWidth < view.scrollWidth - 100;
         }""")
     expect(bar).to_be_hidden()
+    # Leave the tree divider, which handles arrows for keyboard resizing.
+    loc(".row.picked .label").focus()
+    page.keyboard.press("ArrowRight")
+    expect(loc(".time-readout")).to_have_text("+400 ms")
+    expect(loc(".chart.marked")).to_have_count(1)
+    page.keyboard.press("ArrowLeft")
+    expect(loc(".time-readout")).to_have_text("+200.001 ms")
+    expect(bar).to_be_visible()
+    expect(fit).to_have_text("312000000%")
     fit.click()
     expect(fit).to_have_text("100%")
     expect(bar).to_be_visible()
@@ -263,7 +441,7 @@ def check_tree_width(page):
     )
     original = width()
     loc('.row[data-id="1"] .bar').click()
-    loc("#pin").click()
+    compare_from_here(page)
     loc("#in").click()
     chart.evaluate(
         "el=>{el.scrollLeft=el.querySelector('.ticks').clientWidth*0.07;el.scrollTop=32}"
@@ -274,7 +452,7 @@ def check_tree_width(page):
     assert width() == original + 65
     expect(loc(".row.picked")).to_have_attribute("data-id", "1")
     expect(loc(".time-readout")).to_have_text("+100 ms")
-    expect(loc("#unpin")).to_contain_text("+100 ms")
+    expect(loc("#bookmark-base option:checked")).to_contain_text("+100 ms")
     expect(loc("#fit")).to_have_text("200%")
     assert chart.evaluate("""el => el.scrollTop === 32 &&
         Math.abs(el.scrollLeft / el.querySelector('.ticks').clientWidth - 0.07) < 0.002""")
@@ -320,6 +498,11 @@ def check_tree_width(page):
     resize_pane(page, separator, 80)
     page.reload()
     expect(loc(".time-readout")).to_have_text("+0 ms")
+    # Reload also restores helper visibility. The deep branch opens again
+    # and may temporarily raise the minimum until hidden or collapsed.
+    expect(loc("#helpers")).to_be_checked()
+    assert width() == max(narrow + 80, int(separator.get_attribute("aria-valuemin")))
+    loc("#helpers").uncheck()
     assert width() == narrow + 80
     separator.dblclick()
     assert width() == original
@@ -351,7 +534,7 @@ def check_panes(page):
     bottom_height = panel.bounding_box()["height"]
     assert abs(bottom_height - below["height"] - 30) < 2
     loc('.row[data-id="1"] .bar').click()
-    loc("#pin").click()
+    compare_from_here(page)
     loc("#in").click()
     chart.evaluate(
         "el=>{el.scrollLeft=el.querySelector('.ticks').clientWidth*0.07;el.scrollTop=32}"
@@ -368,7 +551,7 @@ def check_panes(page):
     side_width = panel.bounding_box()["width"]
     assert abs(side_width - right["width"] - 61) < 2
     expect(cursor).to_have_text("+100 ms")
-    expect(loc("#unpin")).to_contain_text("+100 ms")
+    expect(loc("#bookmark-base option:checked")).to_contain_text("+100 ms")
     loc("#dock-bottom").click()
     expect(separator).to_have_attribute("aria-orientation", "horizontal")
     assert abs(panel.bounding_box()["height"] - bottom_height) < 2
@@ -444,9 +627,34 @@ def check_embedded_panes(page):
             )
 
     page.route("https://test.invalid/*", route)
-    page.add_init_script(BRIDGE + SNAPSHOTS)
+    # Simulate the per-account plugin store outside the opaque iframe.
+    preferences = {}
+    page.expose_function("readPrefs", lambda: preferences.copy())
+    page.expose_function("writePrefs", lambda data: preferences.update(data))
+    page.add_init_script(
+        BRIDGE
+        + SNAPSHOTS
+        + """
+        const bridge = window.AstrBotPluginView;
+        const get = bridge.apiGet;
+        bridge.apiGet = async path => {
+          const data = await get(path);
+          if (path === "state") data.preferences = await window.readPrefs();
+          return data;
+        };
+        bridge.apiPost = async (path, data) => {
+          if (path !== "preferences") throw new Error(path);
+          await window.writePrefs(data);
+        };
+    """
+    )
     page.goto("https://test.invalid/host")
     loc = page.frame_locator("iframe").locator
+    loc("#layout").select_option("logical")
+    loc("#helpers").check()
+    loc("#sort").select_option("duration")
+    loc("#reset").click()
+    expect(loc("#sort")).to_have_value("duration")
     loc("#dock-right").click()
     width = loc(".ruler .names").bounding_box()["width"]
     resize_pane(page, loc("#tree-divider"), -35)
@@ -456,11 +664,26 @@ def check_embedded_panes(page):
     expect(loc("#timeline")).to_be_visible()
     expect(loc("#details")).to_be_hidden()
     expect(loc("#event-list")).to_be_hidden()
+    page.reload()
+    expect(loc("#timeline")).to_be_visible()
+    expect(loc("#event-list")).to_be_hidden()
+    expect(loc("#details")).to_be_hidden()
+    expect(loc("#layout")).to_have_value("logical")
+    expect(loc("#helpers")).to_be_checked()
+    expect(loc("#sort")).to_have_value("duration")
+    assert loc(".ruler .names").bounding_box()["width"] == width - 35
     loc("#toggle-list").click()
     loc(".event-card").last.click()
     expect(loc("#subject")).to_have_text("another")
     expect(loc("#details")).to_be_hidden()
     loc("#toggle-details").click()
+    expect(loc("#dock-right")).to_have_attribute("aria-pressed", "true")
+    page.reload()
+    expect(loc("#dock-right")).to_have_attribute("aria-pressed", "true")
+    page.locator("iframe").evaluate("el => el.width='920'")
+    expect(loc("#dock-bottom")).to_have_attribute("aria-pressed", "true")
+    assert preferences["dock"] == "right"
+    page.locator("iframe").evaluate("el => el.width='1350'")
     expect(loc("#dock-right")).to_have_attribute("aria-pressed", "true")
     assert not errors, errors
 
@@ -469,16 +692,16 @@ def check_comparison(page):
     load(page, snapshots=True)
     page.locator("#tabs button", has_text="对象树").click()
     cursor = page.locator(".time-readout")
-    baseline = page.locator("#unpin")
-    pin = page.locator("#pin")
+    baseline = page.locator("#bookmark-base option:checked")
+    expect(page.locator("#pin")).to_have_count(0)
     titles = page.locator(".compare-title")
     tree = page.locator(".compare-tree")
     expect(titles.first).to_contain_text("未设置")
     expect(titles.last).to_contain_text("Test.call0")
     page.locator('.row[data-id="1"] .bar').click()
     expect(cursor).to_have_text("+100 ms")
-    expect(baseline).to_be_hidden()
-    pin.click()
+    expect(page.locator(".base-line")).to_be_hidden()
+    compare_from_here(page)
     expect(baseline).to_contain_text("+100 ms")
     page.keyboard.press("ArrowRight")
     expect(cursor).to_have_text("+200 ms")
@@ -510,7 +733,7 @@ def check_comparison(page):
     expect(cursor).to_have_text(
         "+700 ms"
     )  # Skip duplicate and hidden helper endpoints.
-    expect(pin).to_be_disabled()
+    expect(page.locator("#add-bookmark")).to_be_enabled()
     expect(tree.locator("[data-change]")).to_have_count(0)
     page.keyboard.press("ArrowLeft")
     expect(cursor).to_have_text("+400 ms")
@@ -522,19 +745,332 @@ def check_comparison(page):
     page.locator("#search").press("ArrowLeft")
     expect(cursor).to_have_text("+200 ms")
     page.locator('.row[data-id="1"] .fold').click()
-    expect(cursor).to_have_text("+0 ms")
+    expect(cursor).to_have_text("+100 ms")
+    expect(titles.last).to_contain_text("Test.call1 · 开始")
     page.keyboard.press("ArrowRight")
     expect(cursor).to_have_text("+400 ms")
     expect(baseline).to_contain_text("+100 ms")
     page.locator("#tabs button", has_text="字段变化").click()
     expect(titles.last).to_contain_text("+400 ms")
-    baseline.click()
-    expect(baseline).to_be_hidden()
-    pin.click()
+    page.locator("#bookmark-base").select_option("")
+    expect(page.locator(".base-line")).to_be_hidden()
+    compare_from_here(page)
     expect(baseline).to_contain_text("+400 ms")
     page.locator('.event-card[data-id="other"]').click()
     expect(cursor).to_have_text("+0 ms")
-    expect(baseline).to_be_hidden()
+    expect(page.locator(".base-line")).to_be_hidden()
+
+
+def check_waterfall(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    load(
+        page,
+        extra="""
+        info.schema = 3;
+        spans.length = 3;
+        add(2, 280, 710, {active: [[280000,400000],[550000,710000]],
+             waits: [[400000,550000]], waitReason: "等待 Turn 的新事件"});
+        for (const s of spans) s.task = s.id ? 1 : null;
+        spans[0].active = [];
+        spans[1].active = [[100000,170000],[810000,850000]];
+        Object.assign(spans[2], {end:810000, active:[[200000,280000],[710000,810000]],
+                                pauses:[{start:280000,end:710000}]});
+        """,
+    )
+    parent = page.locator('.row[data-id="1"]')
+    handler = page.locator('.row[data-id="2"]')
+    child = page.locator('.row[data-id="3"]')
+    gap = parent.locator(".unrecorded")
+    expect(page.locator("#legend")).to_contain_text("未记录")
+    expect(page.locator(".trace-range .unrecorded")).to_have_count(0)
+    expect(gap).to_have_count(1)
+    expect(gap).to_have_attribute("title", "未记录 30 ms · +170 ms → +200 ms")
+    expect(gap).to_have_css("background-image", re.compile("repeating-linear-gradient"))
+    assert gap.evaluate("""e => getComputedStyle(e).backgroundImage !==
+        getComputedStyle(document.querySelector('#legend .overhead')).backgroundImage""")
+    expect(handler.locator(".unrecorded")).to_have_count(0)
+    expect(child.locator(".unrecorded")).to_have_count(0)
+    lines = handler.locator(".segment.pause")
+    expect(lines).to_have_count(2)
+    for line in (lines.first, page.locator("#legend .pause")):
+        expect(line).to_have_css("background-size", "100% 2px")
+        expect(line).to_have_css("background-repeat", "no-repeat")
+        expect(line).to_have_css("mask-image", "none")
+    active = parent.locator(".segment.active").first
+    nested = parent.locator(".segment.child").first
+    assert active.bounding_box()["height"] == nested.bounding_box()["height"]
+    assert active.evaluate(
+        "e => getComputedStyle(e).backgroundColor"
+    ) != nested.evaluate("e => getComputedStyle(e).backgroundColor")
+    for wait in (handler.locator(".waitingChild"), child.locator(".wait")):
+        expect(wait).to_have_css("background-image", "none")
+        assert wait.evaluate("""e => getComputedStyle(e).backgroundColor ===
+            getComputedStyle(e.closest('.row')).backgroundColor""")
+        wait.hover()
+        expect(wait).to_have_attribute(
+            "title", re.compile("150 ms.*等待 Turn 的新事件")
+        )
+    expect(handler.locator(".waitingChild")).to_have_attribute(
+        "title", re.compile("Test.call3.*同时处于 yield 暂停")
+    )
+    parent.locator(".fold").click()
+    expect(gap).to_have_count(1)
+    parent.locator(".wait").hover()
+    expect(parent.locator(".wait")).to_have_attribute("title", re.compile("Test.call3"))
+    assert not errors, errors
+
+
+def check_task_track(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    load(
+        page,
+        extra="""
+        info.schema = 3;
+        spans.length = 1;
+        spans[0].active = [];
+        add(0,0,1000,{task:1,kind:"slice",active:[[0,100000],[600000,700000],[950000,1000000]],
+           waits:[[200000,600000],[700000,950000]]});
+        add(1,100,180,{task:1,helper:true,active:[[100000,180000]]});
+        for(let i=0;i<15;i++) add(1,120+i,121+i,{task:1,active:[]});
+        add(1,200,920,{task:2,taskRoot:true,active:[[200000,450000],[700000,920000]],
+           waits:[[450000,700000]]});
+        for(let i=0;i<18;i++) add(18,210+i,211+i,{task:2,active:[]});
+        const get = window.AstrBotPluginView.apiGet;
+        window.AstrBotPluginView.apiGet = async path => {
+          const result = await get(path);
+          if(path==="event/test") result.snapshotRanges = [
+            {start:180000,end:200000,span:2,owner:1,task:1,edge:"out"}];
+          return result;
+        };
+        """,
+    )
+    loc = page.locator
+    runs = loc(".task-run")
+    picked = loc(".task-run.highlight")
+    task1 = loc('.task-root[data-task="1"]')
+    task2 = loc('.task-root[data-task="2"]')
+    t2 = loc('.task-run[data-task="2"]')
+    loc("#view-settings").click()
+    expect(loc("#show-tasks")).to_be_checked()
+    expect(loc("#exclude-snapshots")).to_be_checked()
+    loc("#exclude-snapshots").uncheck()
+    loc("#show-costs").check()
+    loc("#view-dialog button").click()
+    expect(runs).to_have_count(5)
+    expect(loc(".task-switch")).to_have_count(4)
+    expect(runs.first).to_have_attribute("title", re.compile("T1.*200 ms"))
+    expect(loc(".task-row + .cost-row")).to_be_visible()
+    assert (
+        runs.evaluate_all(
+            "rs=>new Set(rs.map(r=>getComputedStyle(r).backgroundColor)).size"
+        )
+        == 1
+    )
+    task1.hover()
+    expect(picked).to_have_count(3)
+    task1.locator(".bar").click()
+    page.mouse.move(1, 1)
+    expect(picked).to_have_count(3)
+    t2.first.hover()
+    expect(picked).to_have_count(2)
+    expect(loc(".task-summary")).to_contain_text("T2")
+    page.mouse.move(1, 1)
+    expect(picked).to_have_count(3)
+    loc('.row[data-id="3"] .names').click()
+    expect(picked).to_have_count(0)
+    task1.locator(".fold").click()
+    expect(task2).to_have_count(0)
+    expect(runs).to_have_count(5)
+    t2.last.click()
+    page.mouse.move(2, 2)
+    expect(task2).to_have_class(re.compile("picked"))
+    expect(picked).to_have_count(2)
+    expect(loc(".task-row")).to_be_in_viewport()
+
+    def check_center(row):
+        offset = row.evaluate("""e=>{
+          const v=document.querySelector('#timeline'), r=e.getBoundingClientRect();
+          return r.top + r.height/2 - (v.getBoundingClientRect().top + v.clientHeight +
+              document.querySelector('.watch-strip').getBoundingClientRect().bottom)/2;
+        }""")
+        assert abs(offset) < 2, offset
+
+    check_center(task2)
+    loc('.row[data-id="19"] .names').click()
+    expect(picked).to_have_count(0)
+    task2.hover()
+    expect(picked).to_have_count(2)
+    page.mouse.move(1, 1)
+    expect(picked).to_have_count(0)
+    t2.first.hover()
+    expect(picked).to_have_count(2)
+    page.mouse.move(1, 1)
+    expect(picked).to_have_count(0)
+    task2.locator(".fold").click()
+    t2.last.click()
+    check_center(task2)
+    runs.first.click()
+    check_center(task1)
+    expect(task1).to_have_class(re.compile("picked"))
+    loc("#legend").click()
+    expect(picked).to_have_count(0)
+    loc("#view-settings").click()
+    loc("#exclude-snapshots").check()
+    expect(loc(".cost-row")).to_have_count(0)
+    expect(runs.first).to_have_attribute("title", re.compile("T1.*180 ms"))
+    expect(t2.first).to_have_attribute("title", re.compile("T2.*180 ms.*430 ms"))
+    page.reload()
+    expect(runs).to_have_count(5)
+    loc("#in").click()
+    assert (
+        abs(
+            runs.first.bounding_box()["width"] / loc(".ticks").bounding_box()["width"]
+            - 180 / 980
+        )
+        < 0.001
+    )
+    loc("#view-settings").click()
+    loc("#show-tasks").uncheck()
+    loc("#exclude-snapshots").uncheck()
+    expect(loc(".task-row")).to_have_count(0)
+    expect(loc(".cost-row")).to_be_visible()
+    page.reload()
+    expect(loc(".cost-row")).to_be_visible()
+    expect(loc(".task-row")).to_have_count(0)
+    assert not errors, errors
+
+
+def check_snapshot_time(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    load(
+        page,
+        snapshots=True,
+        extra="""
+        info.schema = 3;
+        other.snapshotUs = info.snapshotUs = 100000;
+        spans.length = 3;
+        spans[0].active = [];
+        Object.assign(spans[1], {task: 1, taskRoot:true, active:[[100000,150000],[400000,850000]]});
+        Object.assign(spans[2], {task: 1, active:[[200000,400000]]});
+        const get = window.AstrBotPluginView.apiGet;
+        window.AstrBotPluginView.apiGet = async path => {
+          const result = await get(path);
+          if(path === "event/test") result.snapshotRanges = [
+            {start:0,end:50000,span:1,owner:0,edge:"in"},
+            {start:150000,end:200000,span:2,owner:1,edge:"in"}];
+          return result;
+        };
+        """,
+    )
+    loc = page.locator
+    toggle = loc("#exclude-snapshots")
+    expect(loc("#total")).to_have_text("约 900 ms")
+    loc("#view-settings").click()
+    toggle.uncheck()
+    loc("#view-dialog button").click()
+    loc("#tabs button", has_text="对象树").click()
+    loc('.row[data-id="1"] .bar').click()
+    compare_from_here(page)
+    loc('.row[data-id="2"] .bar').click()
+    add_mark(page, "入口")
+    expect(loc(".time-readout")).to_have_text("+200 ms")
+    loc("#in").click()
+    expect(loc("#fit")).to_have_text("200%")
+    loc("#view-settings").click()
+    expect(toggle).not_to_be_checked()
+    loc("#show-costs").check()
+    expect(loc(".cost-row")).to_be_visible()
+    toggle.check()
+    expect(loc("#show-costs")).to_be_disabled()
+    expect(loc(".cost-row, .chart .overhead, .chart .overheadChild")).to_have_count(0)
+    expect(loc("#total")).to_have_text("约 900 ms")
+    expect(loc("#fit")).to_have_text("200%")
+    expect(loc("#time-adjustment")).to_contain_text("实测 1 s")
+    expect(loc(".time-readout")).to_have_text("+100 ms")
+    expect(loc(".compare-title").first).to_contain_text("+50 ms")
+    expect(loc("#bookmark-base")).to_have_value("1:start")
+    expect(loc(".row.picked")).to_have_attribute("data-id", "2")
+    expect(loc("#delete-bookmark")).to_be_visible()
+    expect(loc(".delta-time")).to_have_text("Δt +50 ms")
+    loc("#view-dialog button").click()
+    loc("#rename-bookmark").click()
+    loc("#bookmark-name").fill("改名")
+    loc("#bookmark-name").press("Enter")
+    expect(loc(".bookmark.chosen")).to_have_attribute(
+        "title", re.compile("改名.*100 ms")
+    )
+    page.reload()
+    expect(loc("#total")).to_have_text("约 900 ms")
+    loc(".bookmark").last.click()
+    expect(loc(".time-readout")).to_have_text("+100 ms")
+    loc("#view-settings").click()
+    toggle.uncheck()
+    expect(loc(".cost-row")).to_be_visible()
+    expect(loc(".time-readout")).to_have_text("+200 ms")
+    expect(loc("#total")).to_have_text("1 s")
+    toggle.check()
+    loc("#view-dialog button").click()
+    loc('.event-card[data-id="other"]').click()
+    expect(loc("#total")).to_have_text("1 s")
+    loc("#view-settings").click()
+    expect(toggle).to_be_disabled()
+    expect(toggle).not_to_be_checked()
+    expect(loc("#cost-note")).to_contain_text("旧记录")
+    assert not errors, errors
+
+
+def check_bookmarks(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    load(page, snapshots=True)
+    loc = page.locator
+    loc("#tabs button", has_text="对象树").click()
+    loc('.row[data-id="2"] .bar').click()
+    page.keyboard.press("ArrowRight")
+    loc("#add-bookmark").click()
+    expect(loc("#bookmark-name")).to_have_value("Test.call2 的结尾")
+    loc("#bookmark-name").press("Enter")
+    expect(loc("#bookmark-base")).to_have_value("")
+    expect(loc("#delete-bookmark")).to_be_visible()
+    loc('.row[data-id="4"] .bar').click()
+    expect(loc("#delete-bookmark")).to_be_hidden()
+    add_mark(page, "另一个入口")
+    expect(loc(".bookmark.group")).to_have_text("2")
+    loc("#bookmark-base").select_option("2:end")
+    expect(loc(".time-readout")).to_have_text("+400 ms")
+    expect(loc(".delta-time")).to_have_text("Δt +0 μs")
+    expect(loc(".compare-title").first).to_contain_text("Test.call2 · 结束")
+    expect(loc(".compare-title").last).to_contain_text("Test.call4 · 开始")
+    expect(loc(".base-line")).to_be_visible()
+    loc("#rename-bookmark").click()
+    loc("#bookmark-name").fill("同刻入口")
+    loc("#bookmark-name").press("Enter")
+    loc('.row[data-id="1"] .fold').click()
+    loc(".bookmark.group").click()
+    loc("#bookmark-options .bookmark-entry").first.click()
+    expect(loc(".row.picked")).to_have_attribute("data-id", "2")
+    expect(loc(".compare-title").last).to_contain_text("Test.call2 · 结束")
+    loc("#search").press("Delete")
+    expect(loc(".bookmark.group")).to_have_text("2")
+    page.reload()
+    expect(loc(".bookmark.group")).to_have_text("2")
+    expect(loc("#delete-bookmark")).to_be_hidden()
+    loc("#tabs button", has_text="时间标记").click()
+    loc("#panel .bookmark-entry", has_text="同刻入口").click()
+    expect(loc(".row.picked")).to_have_attribute("data-id", "4")
+    loc("#tabs button", has_text="对象树").click()
+    loc("#bookmark-base").select_option("4:start")
+    loc("#delete-bookmark").click()
+    expect(loc("#bookmark-base")).to_have_value("")
+    expect(loc(".time-readout")).to_have_text("+400 ms")
+    loc(".bookmark").click()
+    page.keyboard.press("Delete")
+    expect(loc(".bookmark")).to_have_count(0)
+    expect(loc("#delete-bookmark")).to_be_hidden()
+    assert not errors, errors
 
 
 def check_execution_tree(page, path):
@@ -557,6 +1093,7 @@ def check_execution_tree(page, path):
           apiGet: async path => path === "state" ?
             {enabled:false,mode:"full",running:[],events:[fixture.info]} : fixture
         };"""
+        + BOOKMARK_API
     )
     page.goto("https://test.invalid/index.html")
     if "policy" in fixture:
@@ -567,6 +1104,11 @@ def check_execution_tree(page, path):
     expect(page.locator(".trace-mark")).to_have_count(5)
     expect(page.locator(".row[data-kind=callback]")).to_have_count(4)
     expect(page.locator(".label", has_text=".recurse")).to_have_count(0)
+    page.locator("#view-settings").click()
+    page.locator("#show-tasks").check()
+    page.locator("#view-dialog button").click()
+    periods = page.locator(".task-run").count()
+    assert periods > 0
     if "policy" in fixture:
         page.locator("#level").select_option("all")
     else:
@@ -576,9 +1118,11 @@ def check_execution_tree(page, path):
     expect(page.locator(".row")).to_have_count(len(fixture["spans"]))
     child = page.locator(".row").filter(has_text="Probe.tasks.<locals>.child")
     expect(child.locator(".task")).to_have_count(1)
+    child_task = child.get_attribute("data-task")
+    expect(page.locator(".task-run")).to_have_count(periods)
     child.locator(".task").click()
     page.locator("#tabs button").first.click()
-    expect(page.locator("#panel")).to_contain_text("异步等待")
+    expect(page.locator("#panel")).to_contain_text("Task 直接挂起")
     page.locator("#layout").select_option("tasks")
     expect(page.locator(".row.picked .guide")).to_have_text(re.compile("^[├└]$"))
     if "policy" in fixture:
@@ -586,6 +1130,12 @@ def check_execution_tree(page, path):
     else:
         page.locator("#functions").uncheck()
     expect(page.locator(".label", has_text=".recurse")).to_have_count(0)
+    expect(page.locator(".task-run")).to_have_count(periods)
+    page.locator(f'.task-run[data-task="{child_task}"]').first.evaluate(
+        "b => b.click()"
+    )
+    expect(page.locator(".row.picked")).to_have_attribute("data-task", child_task)
+    expect(page.locator(".row.picked")).to_contain_text("Probe.tasks.<locals>.child")
     assert not errors, errors
 
 
@@ -613,35 +1163,96 @@ def check_objects(page, path):
        presets:{basic:[],full:fixture.policy.options}, running:[],events:[fixture.info]};
        window.AstrBotPluginView={
        ready:async()=>{},apiGet:async path=>path==="state"?state:fixture,
-       apiPost:async(path,body)=>{window.submitted=body;return state}
+       apiPost:async(path,body)=>{
+         if (window.rejectSave) throw new Error("快照池字节数无效");
+         window.submitted=body;
+         state.mode=body.mode;
+         state.enabled=body.enabled;
+         if(body.config) state.config={...body.config,preset:body.mode};
+         return state;
+       }
        };"""
+        + BOOKMARK_API
     )
     page.goto("https://test.invalid/index.html")
     loc = page.locator
     expect(loc("#level")).to_have_value("key")
-    loc("#capture").click()
+    loc("#view-settings").click()
+    loc("#exclude-snapshots").uncheck()
+    expect(loc(".row .overhead").first).to_be_attached()
+    expect(loc(".cost-row")).to_have_count(0)
+    pattern = loc(".row .overhead").first.evaluate(
+        "e => getComputedStyle(e).backgroundImage"
+    )
+    loc("#show-costs").check()
+    loc("#view-dialog button").click()
+    expect(loc(".cost-row .overhead").first).to_be_attached()
+    assert "repeating-linear-gradient" in pattern
+    expect(loc(".row .overhead").first).to_have_css("background-image", pattern)
+    page.reload()
+    expect(loc(".cost-row")).to_be_visible()
+    loc("#view-settings").click()
+    loc("#show-costs").uncheck()
+    loc("#view-dialog button").click()
+    expect(loc(".cost-row")).to_have_count(0)
+    expect(loc("header #mode")).to_have_count(0)
+    loc("#configure").click()
+    expect(loc("#truncate-text")).to_be_checked()
+    expect(loc("#text-limit")).to_have_value("4096")
+    loc("#text-limit").fill("8192")
+    loc("#truncate-text").uncheck()
+    expect(loc("#text-limit")).to_be_disabled()
     loc("#preset").select_option("basic")
     expect(loc("#choices input:checked")).to_have_count(0)
     loc("[name=event]").check()
     loc("#once").check()
     loc("#scope-user").fill("sample-id")
+    loc("#named-locals summary").click()
     loc("#locals").fill("Probe.twice:n")
+    page.evaluate("window.rejectSave = true")
     loc("#apply").click()
-    page.wait_for_function("window.submitted !== undefined")
+    expect(loc("#settings-error")).to_contain_text("保存失败 · 快照池")
+    expect(loc("#scope-user")).to_have_value("sample-id")
+    expect(loc("#locals")).to_have_value("Probe.twice:n")
+    page.evaluate("window.rejectSave = false")
+    loc("#apply").click()
+    expect(loc("#settings")).to_be_hidden()
+    assert not page.evaluate("window.submitted.enabled")
     cfg = page.evaluate("window.submitted.config")
+    assert cfg["scope"] == "key" and not cfg["includeKey"]
+    assert cfg["history"] == "turn" and cfg["recent"] == 10
+    assert not cfg["truncateText"] and cfg["textLimit"] == 8192
+    loc("#configure").click()
+    expect(loc("#truncate-text")).not_to_be_checked()
+    expect(loc("#text-limit")).to_have_value("8192")
+    loc("#truncate-text").check()
+    loc("#text-limit").fill("0")
+    loc("#apply").click()
+    expect(loc("#settings")).to_be_visible()
+    loc("#text-limit").fill("128")
+    loc("#apply").click()
+    expect(loc("#settings")).to_be_hidden()
+    cfg = page.evaluate("window.submitted.config")
+    assert cfg["truncateText"] and cfg["textLimit"] == 128
     assert (
         cfg["once"]
         and cfg["user"] == "sample-id"
         and cfg["options"] == ["event"]
         and cfg["locals"] == ["Probe.twice:n"]
     )
+    loc("#capture").click()
+    expect(loc("#capture")).to_have_text("停止追踪")
+    expect(loc("#settings")).to_be_hidden()
+    assert page.evaluate("window.submitted") == {"mode": "custom", "enabled": True}
+    loc("#capture").click()
+    expect(loc("#capture")).to_have_text("开始追踪")
     loc(".row").filter(has_text="Probe.twice").first.locator(".bar").click()
-    loc("#pin").click()
+    compare_from_here(page)
     loc("[aria-label=对比方式]").select_option("span")
     field = loc(".property").filter(has=loc(".key", has_text=re.compile("^n$")))
     expect(field).to_have_attribute("data-change", "added")
     field.locator(".add-watch").first.click()
-    expect(loc(".watch-row")).to_contain_text("_extras.n")
+    expect(loc(".watch-row:has(.watch-label)")).to_contain_text("_extras.n")
     expect(loc(".sample")).to_have_count(3)
     loc("#changed").check()
     expect(loc(".row").filter(has_text="Probe.twice")).to_have_attribute(
@@ -651,7 +1262,7 @@ def check_objects(page, path):
     loc(".sample", has_text="1").first.click()
     expect(loc(".row.picked")).to_contain_text("AstrMessageEvent.set_extra")
     expect(loc(".sources")).to_contain_text("出口")
-    loc("#pin").click()
+    compare_from_here(page)
     loc(".sample", has_text="2").last.click()
     expect(field).to_have_attribute("data-change", "edited")
     expect(field).to_contain_text("←")
@@ -661,21 +1272,92 @@ def check_objects(page, path):
     loc(".observation button").nth(1).click()
     expect(loc(".row.picked")).to_contain_text("AstrMessageEvent.set_extra")
     x = loc(".watch-label").bounding_box()["x"]
-    loc(".watch-row .track").hover()
+    loc(".watch-row:has(.watch-label) .track").hover()
     page.mouse.wheel(0, -270)
     expect(loc("#fit")).not_to_have_text("100%")
     resize_pane(page, loc("#tree-divider"), 70)
     assert abs(loc(".watch-label").bounding_box()["x"] - x) < 2
     ticks = loc(".ticks").bounding_box()
-    for selector in (".watch-row .track", ".row.picked .track", ".time-cursor"):
+    for selector in (
+        ".watch-row:has(.watch-label) .track",
+        ".row.picked .track",
+        ".time-cursor",
+    ):
         rect = loc(selector).bounding_box()
         assert rect["x"] == ticks["x"] and rect["width"] == ticks["width"]
     loc("#watch-count").click()
-    expect(loc(".watch-row")).to_have_count(0)
+    expect(loc(".watch-row:has(.watch-label)")).to_have_count(0)
     loc("#find").fill("Probe.twice")
     loc("#next-call").click()
     expect(loc(".row.picked")).to_contain_text("Probe.twice")
     assert not errors, errors
+
+
+def check_fields(page):
+    load(
+        page,
+        True,
+        """
+    Object.assign(info, { limited: true, objectCount: 1, snapshotBytes: 200,
+      omissions: {"长文本": 8319, "媒体数据": 4, "快照字节": 10},
+      distinctOmissions: {"长文本": 1, "媒体数据": 2, "快照字节": 3},
+      earlyStop: "等待完成回调超时" });
+    const policy = {options:["event"], scope:"key", textLimit:4096, limit:1500000};
+    const objects = [{id:1, type:"TestEvent", group:"event"}];
+    for (const span of spans) span.waits = [];
+    Object.assign(spans[0], {in:{seq:1,versions:{1:1}},out:{seq:2,versions:{1:2}}});
+    pool[1] = {text:"old", gone:123, data:{sub:1}, same:1};
+    pool[2] = {text:"new", added:456, data:{sub:2}, same:1};
+    window.AstrBotPluginView.apiGet = async path => path === "state" ?
+       {enabled:false,mode:"standard",running:[],events:[info]} :
+       {info,spans,pool,policy,objects};
+    """,
+    )
+    loc = page.locator
+    expect(loc("#meta")).not_to_contain_text("记录已截断")
+    loc("#tabs button", has_text="概览").click()
+    for label in (
+        "部分字段已省略",
+        "快照空间已耗尽",
+        "追踪提前终止",
+        "等待完成回调超时",
+        "1 种不同内容 · 累计 8319 次",
+    ):
+        expect(loc("#panel")).to_contain_text(label)
+    loc("#tabs button", has_text="关键对象").click()
+    loc("[aria-label=对比方式]").select_option("span")
+    expect(loc(".type-legend, .property .symbol")).to_have_count(0)
+    expect(loc("#panel")).not_to_contain_text("点击字段名关注")
+    keys = loc(".single-tree > .property .key")
+    expect(keys).to_have_count(5)
+    for theme in ("light", "dark"):
+        page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
+        positions = keys.evaluate_all("xs => xs.map(x=>x.getBoundingClientRect().left)")
+        assert max(positions) - min(positions) < 1, positions
+        for change, color in (
+            ("added", "ok"),
+            ("removed", "bad"),
+            ("edited", "orange"),
+        ):
+            row = loc(f'.single-tree > .property[data-change="{change}"]')
+            expect(row).to_have_count(1)
+            assert row.evaluate(
+                """(el, name) => {
+              const color = selector => getComputedStyle(el.querySelector(selector)).color;
+              const probe = document.createElement('span');
+              el.append(probe);
+              probe.style.color = 'var(--'+name+')';
+              const result = color('.key') === getComputedStyle(probe).color
+                && color('.value') !== color('.key');
+              probe.remove();
+              return result;
+            }""",
+                color,
+            )
+    expect(loc(".single-tree .branch")).to_have_attribute("aria-expanded", "true")
+    loc(".single-tree .branch").click()
+    expect(loc(".single-tree .branch")).to_have_attribute("aria-expanded", "false")
+    expect(loc(".key", has_text="sub")).to_be_hidden()
 
 
 def check_agent(page, path):
@@ -710,7 +1392,13 @@ def check_agent(page, path):
     loc(".agent-view button", has_text="比较 Messages").click()
     expect(loc("#tabs .selected")).to_have_text("Messages")
     expect(loc(".message.new")).to_have_count(1)
+    loc("#view-settings").click()
+    expect(loc("#show-tasks")).to_be_checked()
+    loc("#exclude-snapshots").uncheck()
+    loc("#show-costs").check()
+    loc("#view-dialog button").click()
     loc("#tabs button", has_text="事件流").click()
+    expect(loc(".task-row + .cost-row + .agent-lanes")).to_be_visible()
     expect(loc(".agent-lanes .watch-row")).to_have_count(2)
     page.set_viewport_size({"width": 1340, "height": 840})
     page.wait_for_timeout(100)
@@ -733,6 +1421,7 @@ def check_agent(page, path):
     expect(loc(".agent-record")).to_have_count(1)
     loc("#tabs button", has_text="Agent").click()
     expect(loc(".agent-lanes")).to_have_count(0)
+    expect(loc(".task-row + .cost-row")).to_be_visible()
     expect(loc("#panel")).not_to_contain_text("NaN")
     assert not errors, errors
 
@@ -807,11 +1496,17 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         check(browser.new_page(viewport={"width": 1280, "height": 800}))
+        check_cursor(browser.new_page(viewport={"width": 1360, "height": 870}))
         check_deep_zoom(browser.new_page(viewport={"width": 1360, "height": 870}))
         check_tree_width(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_panes(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_embedded_panes(browser.new_page(viewport={"width": 1440, "height": 900}))
         check_comparison(browser.new_page(viewport={"width": 1280, "height": 800}))
+        check_fields(browser.new_page(viewport={"width": 1440, "height": 900}))
+        check_waterfall(browser.new_page(viewport={"width": 1360, "height": 860}))
+        check_task_track(browser.new_page(viewport={"width": 1440, "height": 900}))
+        check_snapshot_time(browser.new_page(viewport={"width": 1440, "height": 900}))
+        check_bookmarks(browser.new_page(viewport={"width": 1440, "height": 900}))
         if path := os.environ.get("INSPECTOR_TEST_DOCS"):
             check_execution_tree(
                 browser.new_page(viewport={"width": 1440, "height": 900}), path

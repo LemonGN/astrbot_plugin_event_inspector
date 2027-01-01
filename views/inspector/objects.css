@@ -18,6 +18,10 @@
   border-top: 1px solid var(--border);
   justify-content: flex-end;
 }
+#settings-error {
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
 .settings-body {
   overflow: auto;
   padding: 6px 18px 12px;
@@ -145,7 +149,7 @@
   max-width: 100%;
 }
 .sources,
-.type-legend {
+.object-caption {
   color: var(--dim);
   font-size: 12px;
   margin-bottom: 5px;
@@ -179,20 +183,26 @@
   text-align: left;
   white-space: normal;
 }
-.property .key {
-  color: var(--ink);
+.property .field-name {
+  display: grid;
+  grid-template-columns: 17px minmax(0, 1fr);
+  max-width: 100%;
+  min-width: 0;
+  align-items: baseline;
+}
+.property .field-name .key {
+  grid-area: 1 / 2;
+  color: var(--delta, var(--ink));
   font-weight: 500;
   overflow-wrap: anywhere;
 }
 .property .key:hover {
   text-decoration: underline;
-  color: var(--blue);
-}
-.property .symbol {
-  width: 8px;
 }
 .property .branch {
-  margin-right: -8px;
+  grid-area: 1 / 1;
+  text-align: center;
+  color: var(--dim);
 }
 .property .add-watch {
   color: var(--blue);
@@ -212,6 +222,7 @@
 }
 .value pre {
   white-space: pre-wrap;
+  color: inherit;
 }
 .value.string {
   color: var(--ok);
@@ -219,12 +230,17 @@
 .value.number {
   color: var(--blue);
 }
-.value.boolean,
-.value.enum {
+.value.boolean {
   color: #7755c6;
 }
-[data-theme="dark"] :is(.value.boolean, .value.enum) {
+[data-theme="dark"] .value.boolean {
   color: #cea7ff;
+}
+.value.enum {
+  color: #a33b80;
+}
+[data-theme="dark"] .value.enum {
+  color: #e8a6d2;
 }
 .value.object {
   color: #13848a;
@@ -248,15 +264,6 @@
 }
 .property[data-change="removed"] {
   --delta: var(--bad);
-}
-.property[data-change] :is(.symbol, .value, .key, .instance) {
-  color: var(--delta);
-}
-.property[data-change="removed"] :is(.value, .key, .instance) {
-  text-decoration: line-through;
-}
-.property[data-change] .old + .value {
-  color: var(--dim);
 }
 .watch-strip {
   position: sticky;
@@ -313,8 +320,9 @@
 .watch-row .sample:focus-visible {
   z-index: 3;
 }
-.chart:has(.watch-strip) .time-cursor {
-  z-index: 2;
+.watch-row .track {
+  /* Keep the cursor and baseline below the fixed tree column. */
+  isolation: isolate;
 }
 .chart .ruler {
   z-index: 6;
@@ -342,12 +350,6 @@
   }
 }
 
-.type-legend .types {
-  display: inline-flex;
-  gap: 7px;
-  margin-left: 12px;
-  flex-wrap: wrap;
-}
 #focus select,
 #focus input[type="search"] {
   min-width: 0;
@@ -357,4 +359,64 @@
 }
 #settings .line {
   flex-shrink: 0;
+}
+
+#settings input[type="radio"] {
+  accent-color: var(--blue);
+  margin: 0;
+}
+#settings .option-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+#settings .option-line strong {
+  min-width: 86px;
+  font-size: 12px;
+  font-weight: 600;
+}
+#object-fields .option-line {
+  padding: 3px 0;
+}
+#object-fields .option-line + .option-line {
+  border-top: 1px solid var(--border);
+}
+#scope-hint,
+#history-options p {
+  margin: 5px 0;
+  line-height: 1.55;
+}
+#custom-source,
+#history-options {
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--quiet);
+  border-radius: 6px;
+}
+#custom-source input:not([type="checkbox"]) {
+  min-width: 0;
+  width: min(36vw, 230px);
+}
+#named-locals summary {
+  cursor: pointer;
+  color: var(--blue);
+  font-size: 12px;
+  margin-top: 6px;
+}
+#named-locals textarea {
+  margin: 6px 0;
+}
+#target-label {
+  color: var(--dim);
+  cursor: help;
+  white-space: nowrap;
+}
+#history-scope {
+  max-width: 53vw;
+}
+@media (max-width: 600px) {
+  #settings .option-line strong {
+    width: 100%;
+    padding: 4px 0;
+  }
 }

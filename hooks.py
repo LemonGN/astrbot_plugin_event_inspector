@@ -124,7 +124,7 @@ class Inspector:
         self.enabled = enabled
         self.mode = policy.preset
         self.policy = policy
-        if enabled and policy.monitor:
+        if enabled:
             self.monitor.start()
         if not enabled:
             self.ingress.clear()
@@ -133,9 +133,7 @@ class Inspector:
     def _release(self):
         if not self.enabled and not self.running:
             self._restore()
-        elif not (self.enabled and self.policy.monitor) and not any(
-            t.monitored for t in self.running.values()
-        ):
+        elif not self.enabled and not any(t.monitored for t in self.running.values()):
             self.monitor.stop()
 
     def close(self, *, discard=False):
@@ -153,7 +151,7 @@ class Inspector:
                 trace.finished = True
                 trace.event = None
             else:
-                trace.root["reason"] = "插件卸载，观测结束"
+                trace.interrupt("插件卸载，观测结束")
                 self._finish(trace, state="cancelled")
         self.running.clear()
         self.routing.clear()
@@ -175,7 +173,7 @@ class Inspector:
             event,
             self.policy,
             epoch=epoch,
-            monitored=self.monitor.tool is not None and self.policy.monitor,
+            monitored=self.monitor.tool is not None,
         )
         observe(self.background.receive, trace, event)
         at = (dequeued - epoch) // 1000
@@ -222,8 +220,7 @@ class Inspector:
 
     def _expire(self, trace):
         if not trace.finished:
-            trace.root["reason"] = "未观测到完成回调"
-            trace.limited = True
+            trace.interrupt("Pipeline 结束后 5 秒内未观测到完成回调")
             self._finish(trace, state=trace.closing or "closed")
 
     def _finish(self, trace, exc=None, state="ok"):
@@ -317,7 +314,7 @@ class Inspector:
                 trace.bus.get("registered"),
                 trace.pipeline,
             )
-            if span and "arguments" in trace.opt:
+            if span and trace.objects.captures(span) and "arguments" in trace.opt:
                 span["bound"] = observe(
                     trace.save, {"task": {"$type": type(task).__name__}}
                 )
@@ -725,7 +722,7 @@ class Inspector:
             observe(trace.end, span, error)
             if kind == "handler" and not trace.finished and "args" in span:
                 span["argsAfter"] = observe(
-                    trace.save, observe(trace.objects.copy, fields["args"], inline=True)
+                    trace.save, observe(trace.objects.copy, fields["args"])
                 )
 
     async def _generate(self, generator, kind, name, instance, fields):
@@ -819,5 +816,5 @@ class Inspector:
                 span["reason"] = getattr(instance.run_context, "run_end_reason", None)
             elif not trace.finished and kind == "handler" and "args" in span:
                 span["argsAfter"] = observe(
-                    trace.save, observe(trace.objects.copy, fields["args"], inline=True)
+                    trace.save, observe(trace.objects.copy, fields["args"])
                 )

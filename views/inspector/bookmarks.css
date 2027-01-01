@@ -1,0 +1,135 @@
+.has-bookmarks .ruler {
+  height: 52px;
+}
+.has-bookmarks .ticks span {
+  top: 27px;
+}
+.has-bookmarks .watch-strip {
+  top: 52px;
+}
+.bookmark-layer {
+  position: absolute;
+  inset: 0 0 auto var(--tree);
+  height: 21px;
+  pointer-events: none;
+  overflow: hidden;
+}
+.bookmark-layer .bookmark {
+  position: absolute;
+  top: 1px;
+  width: 20px;
+  min-width: 0;
+  height: 20px;
+  transform: translateX(-50%);
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--dim);
+  background: transparent;
+  pointer-events: auto;
+}
+.bookmark::before {
+  content: "";
+  display: block;
+  width: 11px;
+  height: 15px;
+  margin: auto;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 75%, 0 100%);
+}
+.bookmark-layer .bookmark.baseline {
+  color: var(--orange);
+}
+.bookmark-layer .bookmark:is(:hover, :focus-visible, .chosen) {
+  color: var(--blue);
+  background: var(--selected);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.bookmark-layer .bookmark.group {
+  font: bold 11px/18px var(--mono);
+  border: 1px solid;
+}
+.bookmark.group::before {
+  display: none;
+}
+.bookmark-layer .bookmark.baseline.chosen {
+  border-bottom: 2px solid var(--orange);
+}
+.base-line,
+.hover-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px dashed var(--orange);
+  margin-left: -0.5px;
+}
+.has-base .watch-row .track::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--base-at);
+  border-left: 1px dashed var(--orange);
+  pointer-events: none;
+  z-index: 3;
+}
+.hover-line {
+  border-color: var(--dim);
+}
+#delete-bookmark {
+  color: var(--bad);
+}
+#bookmark-dialog,
+#bookmark-chooser,
+#view-dialog {
+  width: min(410px, 92vw);
+  overflow-wrap: anywhere;
+}
+#bookmark-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+#bookmark-name {
+  width: 100%;
+}
+#bookmark-form .actions {
+  justify-content: flex-end;
+}
+#bookmark-options {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 12px 0;
+}
+.bookmark-entry {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  margin-bottom: 6px;
+}
+.bookmark-entry small {
+  color: var(--dim);
+  grid-column: 1;
+}
+.bookmark-entry.chosen {
+  border-color: var(--blue);
+  background: var(--selected);
+}
+.base-tag {
+  grid-area: 1 / 2 / 3 / 3;
+  align-self: center;
+  color: var(--orange);
+}
+.bookmark-select {
+  color: var(--dim);
+}
+#bookmark-base {
+  max-width: min(100%, 340px);
+}
+.delta-time {
+  font-family: var(--mono);
+}

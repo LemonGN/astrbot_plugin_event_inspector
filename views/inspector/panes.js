@@ -1,21 +1,11 @@
 import { $ } from "./ui.js";
 
-const key = "astrbot.event-inspector.panes.v1";
 const minChartWidth = 468,
   minPanelWidth = 320,
   minChartHeight = 97,
   minPanelHeight = 145,
   dividerSize = 7;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-
-function preferences() {
-  try {
-    return JSON.parse(localStorage.getItem(key)) ?? {};
-  } catch {
-    // Embedded plugin pages can run with browser storage disabled.
-    return {};
-  }
-}
 
 function setRange(handle, min, max, value) {
   const pixels = Math.round(clamp(value, min, max));
@@ -61,7 +51,7 @@ function bindDivider(handle, direction, onResize, save) {
   };
 }
 
-export function setupPanes(navigation, resizeTimeline) {
+export function setupPanes(navigation, resizeTimeline, saved, save) {
   const trace = $("trace"),
     list = $("event-list"),
     area = $("chart-area"),
@@ -73,7 +63,6 @@ export function setupPanes(navigation, resizeTimeline) {
   const bottom = $("dock-bottom"),
     right = $("dock-right"),
     toggle = $("toggle-details");
-  const saved = preferences();
   const split = {
     bottom: Number.isFinite(saved.bottom) ? clamp(saved.bottom, 0, 1) : 0.37,
     right: Number.isFinite(saved.right) ? clamp(saved.right, 0, 1) : 0.38,
@@ -82,17 +71,6 @@ export function setupPanes(navigation, resizeTimeline) {
   let hidden = saved.hidden === true;
   let full = false;
   let treeWidth = Number.isFinite(saved.treeWidth) ? saved.treeWidth : null;
-
-  function save() {
-    try {
-      localStorage.setItem(
-        key,
-        JSON.stringify({ ...split, dock, hidden, treeWidth, listHidden: list.hidden }),
-      );
-    } catch {
-      // The controls still work for the lifetime of this page.
-    }
-  }
 
   function showList(show) {
     list.hidden = !show;
@@ -175,7 +153,7 @@ export function setupPanes(navigation, resizeTimeline) {
     navigation.maximize(value);
     full = value;
     const anchor = full ? $("maximize") : $("out").parentElement;
-    anchor.before($("pin").parentElement);
+    anchor.before($("add-bookmark").parentElement);
     $("maximize").textContent = full ? "还原面板" : "放大面板";
     layout();
   }
@@ -185,20 +163,28 @@ export function setupPanes(navigation, resizeTimeline) {
     dock = position;
     hidden = !show;
     layout();
-    save();
+    save({ dock, hidden });
   }
 
   $("toggle-list").onclick = () => {
     showList(list.hidden);
     layout();
-    save();
+    save({ listHidden: list.hidden });
   };
   bottom.onclick = () => showDetails(true, "bottom");
   right.onclick = () => showDetails(true, "right");
   toggle.onclick = () => showDetails(hidden);
   $("maximize").onclick = () => maximize(!full);
 
-  bindDivider(divider, -1, (value) => size(trace.dataset.dock === "right", value), save);
+  bindDivider(
+    divider,
+    -1,
+    (value) => size(trace.dataset.dock === "right", value),
+    () => {
+      const side = divider.getAttribute("aria-orientation") === "vertical" ? "right" : "bottom";
+      save({ [side]: split[side] });
+    },
+  );
   bindDivider(
     treeDivider,
     1,
@@ -206,12 +192,12 @@ export function setupPanes(navigation, resizeTimeline) {
       treeWidth = value;
       resizeTimeline();
     },
-    save,
+    () => save({ treeWidth }),
   );
   treeDivider.ondblclick = () => {
     treeWidth = null;
     resizeTimeline();
-    save();
+    save({ treeWidth });
   };
 
   showList(saved.listHidden !== true);

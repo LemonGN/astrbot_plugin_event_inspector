@@ -25,7 +25,7 @@ export function eventSnapshot(doc, point) {
 function heading(label, snapshot) {
   const cell = el("div", "compare-title");
   cell.append(el("strong", "", label), el("span", "", snapshot?.time ?? "未设置"));
-  const text = snapshot?.reason || snapshot?.source || "点击「设为基准」固定当前快照";
+  const text = snapshot?.reason || snapshot?.source || "从时间标记中选择比较基准";
   cell.append(el("small", "", text));
   cell.title = snapshot?.label ?? text;
   return cell;

@@ -35,11 +35,7 @@ class Background:
         self.slices = {}
 
     def spawn(self, source, caller, task):
-        if (
-            "delegation" not in source.opt
-            or not source.monitored
-            or "core" not in source.opt
-        ):
+        if "delegation" not in source.opt or not source.monitored:
             return False
         coro = task.get_coro()
         code = getattr(coro, "cr_code", None)
@@ -176,9 +172,11 @@ class Background:
             if not scope or scope[0] != child.key:
                 self.owner.scope.set((child.key, 0, child.id))
 
-    def finish_slice(self, task, state):
+    def finish_slice(self, task, state, reason=None):
         item = self.slices.pop(task, None)
         if item and item[3]:
+            if reason:
+                item[3].interrupt(reason)
             self.owner._finish(item[3], state=state)
 
     def done(self, task):
@@ -195,12 +193,12 @@ class Background:
         self.owner._finish(trace, state=state)
 
     def expire(self, task):
-        self.finish_slice(task, "closed")
+        reason = "后台任务运行超过 10 分钟，已停止观测"
+        self.finish_slice(task, "closed", reason)
         trace = self.tasks.pop(task, None)
         if trace and not trace.finished:
             task.remove_done_callback(self.done)
-            trace.omit("后台观测时限")
-            trace.root["reason"] = "后台工作仍在运行，已停止观测"
+            trace.interrupt(reason)
             self.owner._finish(trace, state="closed")
 
     def submit(self, source, caller, event):

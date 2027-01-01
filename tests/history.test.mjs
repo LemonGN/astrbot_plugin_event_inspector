@@ -2,16 +2,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   boundaries,
+  caption,
   changes,
   compare,
   deltas,
   gap,
+  hydrate,
   missing,
   pointOf,
   valueAt,
 } from "../views/inspector/history.js";
 
 const ref = (id, v) => ({ $id: id, $v: v });
+assert.equal(caption({}, { $state: "已截断", preview: "你好…", length: 6 }), '"你好…"');
+assert.equal(
+  caption({}, { $state: "媒体已省略", $type: "image/png", length: 100, unit: "字符" }),
+  "image/png · 媒体已省略 · 100 字符",
+);
 const synthetic = {
   pool: [null, { n: 1, empty: null }, { n: 2, flag: false }, { n: 1, empty: null }],
 };
@@ -62,5 +69,78 @@ if (process.env.INSPECTOR_TEST_DOCS) {
   });
   assert.equal(selected.length, 3);
   assert.notEqual(selected[1].value.$id, selected[2].value.$id);
+
+  // Read the actual compressed-pool API representation of an offline Turn.
+  const learned = hydrate(JSON.parse(readFileSync(file + ".packed")));
+  const event = learned.objects.find((o) => o.group === "event").id;
+  const response = learned.spans.find((s) => s.name === "RespondStage.process" && !s.empty);
+  assert.equal(
+    valueAt(
+      learned,
+      { id: event, path: ["_result", "chain", 0, "text"] },
+      pointOf(response, "start"),
+    ),
+    "上海今天晴，气温 25°C。",
+  );
+  const helper = learned.spans.find((s) => s.name === "Message.serialize");
+  assert.equal(valueAt(learned, { id: event }, pointOf(helper, "start")), gap);
 }
 console.log("Typed object differences, partial data and boundary history passed.");
+
+// Shared descendants, bounded deltas and structural-only edges are independent.
+{
+  const { hydrate, omission, pointOf, valueAt, gap } = await import(
+    "../views/inspector/history.js"
+  );
+  const packed = {
+    poolCodec: 1,
+    pool: [
+      "cut",
+      "long text",
+      { text: { $d: 1 } },
+      [{ $d: 2 }],
+      { $blocks: [3, 3] },
+      { a: 1, b: true, nested: { $d: 4 } },
+      { $base: 5, set: { a: 2 }, del: ["b"] },
+      { link: { $id: 9, $v: 6 } },
+    ],
+    spans: [{ id: 0, snapshot: "helper", start: 0, end: 8, in: { seq: 1 }, out: { seq: 2 } }],
+  };
+  const record = hydrate(packed);
+  assert.equal(record.pool[5].b, true);
+  assert.deepEqual(record.pool[6], {
+    a: 2,
+    nested: [{ text: "long text" }, { text: "long text" }],
+  });
+  assert.equal(record.pool[5].nested, record.pool[6].nested);
+  assert.equal(record.pool[4][0], record.pool[4][1]);
+  assert.deepEqual(record.pool[7].link, { $id: 9, $v: 6 });
+  assert.equal(hydrate(record), record);
+  assert.match(omission(record.spans[0]), /调用/);
+  const point = pointOf(record.spans[0], "end");
+  assert.equal(point.seq, 2);
+  assert.equal(valueAt(record, { id: 1 }, point), gap);
+}
+
+// Missing observations interrupt a timeline without adding fictitious changes.
+{
+  const doc = {
+    pool: [null, { x: 1 }, { x: 2 }],
+    spans: [1, null, 1, null, 2].map((v, id) => ({
+      id,
+      start: id,
+      in: { seq: id + 1, versions: v ? { 1: v } : {} },
+    })),
+  };
+  const watch = { id: 1, path: ["x"] };
+  const history = changes(doc, watch);
+  assert.deepEqual(
+    history.map((p) => p.value),
+    [1, 2],
+  );
+  assert.equal(history[1].afterGap, true);
+  assert.deepEqual(
+    changes(doc, watch, boundaries(doc), true).map((p) => p.value),
+    [1, gap, 1, gap, 2],
+  );
+}

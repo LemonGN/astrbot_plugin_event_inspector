@@ -26,7 +26,6 @@ class Execution:
         self.published = {}
         self.latest_message = {}
         self.delivering = {}
-        self.remaining = 48000
 
     def clear(self):
         self.frames.clear()
@@ -46,6 +45,8 @@ class Execution:
     def spawned(self, task, caller, at=None):
         if task not in self.created:
             self.created[task] = (caller, at)
+            if caller is not None and caller < len(self.trace.spans):
+                self.trace.spans[caller]["createdTask"] = True
 
     def callback(self, parent, name, registered, source=None, frame=None):
         span = self.trace.begin(parent, "callback", name, detached=True, frame=frame)
@@ -134,7 +135,7 @@ class Execution:
 
     def link(self, source, target, kind, at=None, label=None, received=None):
         if len(self.links) >= 1200:
-            self.trace.limited = True
+            self.trace.omit("调用关联数量")
             return
         self.links.append(
             {
@@ -167,7 +168,7 @@ class Execution:
         if not isinstance(payload, (MessageCompleted, TextDelta, TurnFinished)):
             return
         if len(self.published) >= 4096:
-            self.trace.limited = True
+            self.trace.omit("待关联的消息产出数量")
             return
         if isinstance(payload, TurnFinished):
             # Buffered presentation releases the accumulated text at TurnFinished.
@@ -220,14 +221,16 @@ class Execution:
             self.link(span, segment, "resume", segment["start"])
         return segment
 
-    def switch(self, task, span):
+    def switch(self, task, span, now=None):
         """Charge time only to the innermost executing function of this task.
 
         Args:
             task: Current asyncio task.
             span: Function being entered or resumed, or None on exit.
+            now: Shared boundary with a wait or snapshot, in microseconds.
         """
-        now = self.trace.now()
+        if now is None:
+            now = self.trace.now()
         previous = self.executing.pop(task, None)
         if self.trace.finished:
             return
@@ -237,19 +240,15 @@ class Execution:
                 active[-1][1] = now
         if span is not None:
             self.executing[task] = span
-            if self.remaining > 0:
-                self.remaining -= 1
-                span["active"].append([now, None])
-            else:
-                self.trace.limited = True
+            span["active"].append([now, None])
 
     def park(self, task):
         """Start one wait for the innermost active call, not every await frame."""
         span = self.executing.get(task)
-        if span is None or self.trace.finished or self.remaining <= 0:
+        if span is None or self.trace.finished:
             return
-        self.switch(task, None)
         point = [self.trace.now(), None]
+        self.switch(task, None, point[0])
         span["waits"].append(point)
         self.parked[task] = (span, point)
         if span["name"] == "AgentTurn.events":
@@ -267,7 +266,7 @@ class Execution:
                 source, at = notification
                 self.link(source, span, "wake", at, received=point[1])
             if span["end"] is None:
-                self.switch(task, span)
+                self.switch(task, span, point[1])
 
     @types.coroutine
     def drive(self, awaitable, task):

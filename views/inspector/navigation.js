@@ -1,10 +1,31 @@
-import { axis, onProject } from "./axis.js";
+import { axis } from "./axis.js";
 
 export const gestures =
-  "左侧滚轮上下滚动 · 右侧滚轮缩放时间轴 · Shift + 滚轮横移 · 中键拖动视图\n点击时间条定位到开始 · 拖动或按 ← → 在可见起止点间移动";
+  "左侧滚轮上下滚动 · 右侧滚轮缩放时间轴 · Shift + 滚轮横移 · 中键拖动视图\n拖出左右边缘自动滚动 · ← → 跳到上一个或下一个起止点，含折叠行自身";
 
 function boundary(row, edge) {
   return { id: row.id, edge, at: row[edge] };
+}
+
+// A fold replaces the label in the DOM. Keep it alive for the second click
+// while selecting immediately. Keyboard activation doesn't need a delay.
+export function bindSpanLabel(label, select, fold, focus) {
+  let timer;
+  label.onclick = (event) => {
+    event.stopPropagation();
+    clearTimeout(timer);
+    if (event.detail > 1) return;
+    select();
+    if (!fold) return;
+    if (!event.detail) return fold(true);
+    timer = setTimeout(() => {
+      if (label.isConnected && label.closest(".row.picked")) fold(false);
+    }, 320);
+  };
+  label.ondblclick = () => {
+    clearTimeout(timer);
+    focus();
+  };
 }
 
 // Points are in event time, independent of zoom or the CSS minimum bar width.
@@ -26,9 +47,11 @@ function nearestBoundary(points, time, direction = 0, preferred) {
   return best;
 }
 
-export function bindNavigation(view, zoomBy, revealStart, onChange) {
+export function bindNavigation(view, zoomBy, panTo, onChange) {
   let chart, rows, total, ticks, readout, drag;
-  let selected, panelPoints;
+  let selected, treePoints;
+  let maximized = false,
+    revealOnRestore = false;
   let resetScroll = false;
 
   function mark(point) {
@@ -36,23 +59,54 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
       point?.id !== selected?.id || point?.edge !== selected?.edge || point?.at !== selected?.at;
     selected = point;
     positionCursor();
-    readout.hidden = point === null;
     if (changed) onChange(point);
-    if (point === null) return;
-    readout.value = "+" + point.at / 1000 + " ms";
-    readout.title = "距事件开始 " + point.at + " μs · ← → 切换时间点";
   }
 
+  // The virtual time surface can be much wider than the visible waterfall.
+  // During edge scrolling preview the time at the edge, without fabricating
+  // a snapshot. Only a real span boundary is committed on release.
   function positionCursor() {
-    const position = selected ? axis.fraction(selected.at) : -1;
-    const visible = position >= 0 && position <= 1;
+    if (!chart) return;
+    const left = view.scrollLeft;
+    const width = axis.viewport;
+    const edge = drag?.edge;
+    const x = edge
+      ? left + (edge < 0 ? 0 : drag.width)
+      : axis.fraction(selected?.at ?? 0) * axis.width;
+    const visible = !!(edge || selected) && x >= left && x <= left + width;
     chart.classList.toggle("marked", visible);
-    if (visible) chart.style.setProperty("--at", position * 100 + "%");
+    if (visible) {
+      const center = edge ? x - edge : x;
+      chart.style.setProperty("--at", (center / axis.width) * 100 + "%");
+    }
+    const at = edge ? Math.round(axis.time(x / axis.width)) : selected?.at;
+    readout.hidden = at == null;
+    if (at == null) return;
+    const value = "+" + at / 1000 + " ms";
+    if (readout.value !== value) {
+      readout.value = value;
+      readout.title = "距事件开始 " + at + " μs · ← → 切换时间点";
+    }
+  }
+
+  function reveal(point, vertical = false) {
+    if (!point || !view.clientWidth) return;
+    const x = axis.fraction(point.at) * axis.width - view.scrollLeft;
+    if (x < 0) panTo(point.at, 16);
+    else if (x > axis.viewport) panTo(point.at, axis.viewport - 16);
+    if (!vertical) return;
+    const row = rows.find((r) => r.id === point.id);
+    if (!row) return;
+    const rect = row.bar.closest(".row").getBoundingClientRect();
+    const top = (chart.querySelector(".watch-strip") ?? ticks).getBoundingClientRect().bottom;
+    const bottom = view.getBoundingClientRect().top + view.clientHeight;
+    if (rect.top < top) view.scrollTop -= top - rect.top;
+    else if (rect.bottom > bottom) view.scrollTop += rect.bottom - bottom;
   }
 
   // Only collect on a new gesture. A running event can replace the entire
   // chart while dragging, so never reuse screen coordinates across redraws.
-  function visiblePoints(ruler) {
+  function visiblePoints(ruler, includeOffscreen = false) {
     const box = view.getBoundingClientRect();
     const edgeY =
       chart.querySelector(".watch-strip")?.getBoundingClientRect().bottom ?? ruler.bottom;
@@ -64,13 +118,13 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
     );
     const points = [];
     for (const row of rows) {
-      if (row.closed || row.bar.hidden) continue;
-      const rect = row.bar.getBoundingClientRect();
+      if (!includeOffscreen && row.bar.hidden) continue;
+      const rect = (includeOffscreen ? row.bar.parentElement : row.bar).getBoundingClientRect();
       if (rect.top >= bottom) break;
       if (rect.bottom <= edgeY) continue;
       for (const edge of ["start", "end"]) {
         const x = ruler.left + axis.fraction(row[edge]) * ruler.width;
-        if (left <= x && x <= right) points.push(boundary(row, edge));
+        if (includeOffscreen || (left <= x && x <= right)) points.push(boundary(row, edge));
       }
     }
     return points;
@@ -82,6 +136,46 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
     const points = drag ? (drag.points ??= visiblePoints(ruler)) : visiblePoints(ruler);
     const point = nearestBoundary(points, axis.time((clientX - ruler.left) / ruler.width));
     if (point && point.at !== selected?.at) mark(point);
+  }
+
+  function scrollEdge(now) {
+    if (!drag?.edge) return;
+    const elapsed = Math.max(0, Math.min(50, now - drag.last));
+    drag.last = now;
+    view.scrollLeft += drag.speed * elapsed;
+    positionCursor();
+    const atEnd =
+      drag.edge < 0
+        ? view.scrollLeft === 0 && axis.fraction(0) >= 0
+        : view.scrollLeft + axis.viewport >= axis.width && axis.fraction(total) <= 1;
+    if (atEnd) {
+      drag.frame = null;
+      return;
+    }
+    drag.frame = requestAnimationFrame(scrollEdge);
+  }
+
+  function moveCursor(clientX) {
+    const left = chart.querySelector(".names").getBoundingClientRect().right;
+    const right = Math.min(left + axis.viewport, view.parentElement.getBoundingClientRect().right);
+    const outside = clientX - Math.max(left, Math.min(right, clientX));
+    if (outside) {
+      drag.edge = Math.sign(outside);
+      drag.width = right - left;
+      drag.speed = drag.edge * Math.min(1.2, 0.15 + Math.abs(outside) / 100);
+      if (drag.frame == null) {
+        drag.last = performance.now();
+        drag.frame = requestAnimationFrame(scrollEdge);
+      }
+      positionCursor();
+      return;
+    }
+    if (drag.edge) {
+      cancelAnimationFrame(drag.frame);
+      drag.frame = drag.edge = null;
+      positionCursor();
+    }
+    seek(clientX);
   }
 
   function wheel(e) {
@@ -112,7 +206,7 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
   function onAxis(e) {
     return (
       e.target.closest(".chart") &&
-      !e.target.closest(".names") &&
+      !e.target.closest(".names, .bookmark") &&
       e.clientX >= chart.querySelector(".names").getBoundingClientRect().right
     );
   }
@@ -133,7 +227,7 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
       e.preventDefault();
       view.classList.add("panning");
       view.setPointerCapture(e.pointerId);
-    }
+    } else e.target.setPointerCapture(e.pointerId);
   });
   view.addEventListener("auxclick", (e) => {
     if (e.button === 1) e.preventDefault();
@@ -154,18 +248,34 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
       view.setPointerCapture(e.pointerId);
       view.classList.add("seeking");
     }
-    seek(e.clientX);
+    moveCursor(e.clientX);
   });
-  function stop() {
+  function stop(commit = false) {
+    if (!drag) return;
+    const { edge, frame, width } = drag;
+    if (frame != null) cancelAnimationFrame(frame);
     drag = null;
     view.classList.remove("panning", "seeking");
+    if (!edge) return;
+    if (commit) {
+      const at = axis.time((view.scrollLeft + (edge < 0 ? 0 : width)) / axis.width);
+      const point = nearestBoundary(visiblePoints(ticks.getBoundingClientRect(), true), at);
+      if (point) {
+        mark(point);
+        reveal(point);
+        return;
+      }
+    }
+    positionCursor();
   }
-  for (const type of ["pointerup", "pointercancel", "lostpointercapture", "pointerleave"]) {
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
     view.addEventListener(type, (e) => {
-      if (drag?.id === e.pointerId && !view.hasPointerCapture(e.pointerId)) stop();
+      if (drag?.id !== e.pointerId) return;
+      if (type === "lostpointercapture" && view.hasPointerCapture(e.pointerId)) return;
+      stop(type === "pointerup");
     });
   }
-  window.addEventListener("blur", stop);
+  window.addEventListener("blur", () => stop());
   view.addEventListener("click", (e) => {
     if (e.button !== 0 || !onAxis(e)) return;
     const bar = e.target.closest(".bar");
@@ -175,10 +285,8 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
     // An explicit click refers to that exact call, even with coincident
     // timestamps or when only part of a zoomed bar is in view.
     const point = boundary(row, "start");
-    point.folded = row.closed;
     mark(point);
-    const x = ticks.clientWidth * axis.fraction(point.at);
-    if (x < view.scrollLeft) revealStart(point.at);
+    reveal(point);
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -191,7 +299,7 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
       e.shiftKey ||
       !chart ||
       view.closest("[hidden]") ||
-      (!view.clientWidth && !panelPoints) ||
+      (!view.clientWidth && !maximized) ||
       drag ||
       e.target.isContentEditable ||
       e.target.closest("input:not([type=checkbox]), select, textarea, dialog, [role=textbox]")
@@ -200,45 +308,55 @@ export function bindNavigation(view, zoomBy, revealStart, onChange) {
     e.preventDefault();
     const direction = e.key === "ArrowRight" ? 1 : -1;
     const at = selected?.at ?? (direction > 0 ? -1 : total + 1);
-    const points = panelPoints ?? visiblePoints(ticks.getBoundingClientRect());
+    // Rows already exclude filtered nodes and hidden descendants. Don't use
+    // DOM visibility here: the next point can lie beyond the virtual surface.
+    treePoints ??= rows.flatMap((row) => [boundary(row, "start"), boundary(row, "end")]);
     const point = nearestBoundary(
-      points,
+      treePoints,
       at,
       direction,
       Number(chart.querySelector(".row.picked")?.dataset.id),
     );
-    if (point) mark(point);
+    if (point) {
+      mark(point);
+      if (maximized) revealOnRestore = true;
+      else reveal(point, true);
+    }
   });
 
   return {
+    positionCursor,
     locate(point) {
       if (chart && rows.some((r) => r.id === point.id)) mark(point);
     },
     maximize(large) {
-      // Keep the same stepping range when the details panel covers the chart.
-      panelPoints = large ? visiblePoints(ticks.getBoundingClientRect()) : null;
+      maximized = large;
+      if (!large && revealOnRestore) {
+        revealOnRestore = false;
+        requestAnimationFrame(() => reveal(selected, true));
+      }
     },
     reset() {
       stop();
       selected = null;
-      panelPoints = null;
+      maximized = revealOnRestore = false;
       resetScroll = true;
     },
     update(element, boundaries, duration) {
       chart = element;
       rows = boundaries;
+      treePoints = null;
       total = duration;
       ticks = chart.querySelector(".ticks");
       readout = chart.querySelector(".time-readout");
-      onProject(chart.querySelector(".time-cursor"), positionCursor);
       if (resetScroll) view.scrollTo(0, 0);
       resetScroll = false;
       if (drag) drag.points = null;
       // Panning keeps the selected event time. Re-snap only if the endpoint
       // vanished after a fold, a layout change or a live refresh.
       const row = selected && rows.find((r) => r.id === selected.id);
-      if (row && (!row.closed || selected.folded)) {
-        mark({ ...boundary(row, selected.edge), folded: row.closed });
+      if (row) {
+        mark(boundary(row, selected.edge));
       } else {
         mark(nearestBoundary(visiblePoints(ticks.getBoundingClientRect()), selected?.at ?? 0));
       }

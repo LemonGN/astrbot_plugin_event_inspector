@@ -6,9 +6,9 @@ export function viewingDelegation() {
 import { alignMessages } from "./agent-data.js";
 import { showAgent, eventTracks } from "./agent.js";
 import { configuration } from "./settings.js";
-import { reference, objectName } from "./history.js";
+import { reference, objectName, omission } from "./history.js";
 import { $, el, button, select, labels, duration, relations, kinds } from "./ui.js";
-import { lengthOf, folded } from "./timeline.js";
+import { lengthOf, folded, intervals } from "./timeline.js";
 import { comparisonHeading, objectComparison } from "./comparison.js";
 
 let tab, start, end, left, right, changesOnly, pointCount, clickedPause;
@@ -17,7 +17,8 @@ export function openTab(name) {
   $("panel").scrollTop = 0;
 }
 export function comparing(comparison) {
-  if (["关键对象", "Agent", "事件流", "Skill", "MCP", "子代理"].includes(tab)) return true;
+  if (["关键对象", "时间标记", "Agent", "事件流", "Skill", "MCP", "子代理"].includes(tab))
+    return true;
   return tab === "对象树" || (comparison.base && (tab === "字段变化" || tab === "JSON"));
 }
 
@@ -62,6 +63,35 @@ function tree(name, value, depth = 0) {
   return box;
 }
 
+function captureSummary(panel, { info, policy }) {
+  panel.append(
+    tree("快照池用量", info.snapshotBytes + " / " + policy.limit + " 字节"),
+    tree("追踪对象数", info.objectCount),
+  );
+  if (info.earlyStop) panel.append(tree("追踪提前终止", info.earlyStop));
+  const omitted = {};
+  for (const [reason, count] of Object.entries(info.omissions)) {
+    const distinct = info.distinctOmissions?.[reason];
+    const total = (distinct == null ? "" : distinct + " 种不同内容 · ") + "累计 " + count + " 次";
+    if (reason === "快照字节") {
+      panel.append(tree("快照空间已耗尽", "可用预算不足以保存新版本 · " + total));
+    } else {
+      const label = {
+        长文本: "普通文本超过 " + (policy.textLimit ?? 4096) + " 个字符",
+        媒体数据: "媒体仅保留类型与长度",
+        二进制数据: "二进制数据仅保留类型与长度",
+        临时快照字节: "候选函数的临时快照超出预算",
+        对象数量: "可用对象名额不足",
+        集合长度: "集合超过 128 项",
+        快照深度或长度: "达到采样深度或节点数量上限",
+      }[reason];
+      omitted[label ?? reason] = total;
+    }
+  }
+  if (Object.keys(omitted).length) panel.append(tree("部分字段已省略", omitted));
+  panel.append(tree("采集设置", configuration(policy)));
+}
+
 function diff(a, b, path, output) {
   if (a === b) return;
   if (
@@ -86,6 +116,7 @@ function diff(a, b, path, output) {
 }
 
 function snapshots(doc, span, panel, redraw, comparison) {
+  comparison.bookmarks.selector(panel);
   if (comparing(comparison)) {
     panel.append(comparisonHeading(comparison));
     if (tab === "对象树") {
@@ -94,7 +125,7 @@ function snapshots(doc, span, panel, redraw, comparison) {
     }
     const a = comparison.base.value;
     const b = comparison.current?.value;
-    if (!b) return;
+    if (!a || !b) return;
     if (tab === "JSON") {
       const columns = el("div", "columns");
       columns.append(code(a), code(b));
@@ -179,7 +210,7 @@ function messages(doc, span, panel, redraw) {
   while (runner && runner.kind !== "runner") runner = doc.spans[runner.parent];
   const points = runner?.checkpoints;
   if (!points?.length) {
-    panel.append(el("p", "muted", "完整追踪模式会记录 Runner 的上下文。"));
+    panel.append(el("p", "muted", "开启「本轮 Messages」后可查看 Runner 上下文。"));
     return;
   }
   const latest = points.length - 1;
@@ -225,7 +256,19 @@ function messages(doc, span, panel, redraw) {
     }),
   );
   panel.append(bar);
-  if (a.omitted || b.omitted) panel.append(el("p", "error", "仅保留每轮最后 512 条上下文。"));
+  if (a.historyOmitted || b.historyOmitted)
+    panel.append(
+      el(
+        "p",
+        "muted",
+        "按上下文范围省略历史消息 · 基准 " +
+          (a.historyOmitted || 0) +
+          " 条，当前 " +
+          (b.historyOmitted || 0) +
+          " 条",
+      ),
+    );
+  if (a.omitted || b.omitted) panel.append(el("p", "muted", "仅保留每轮最后 512 条上下文。"));
   if ([a, b].some((p) => new Set(p.messages).size < p.messages.length))
     panel.append(el("p", "muted", "有重复内容，缺少唯一标识时按顺序对齐，归属可能不唯一。"));
   if ([a, b].some((p) => p.messages.includes(0)))
@@ -318,6 +361,7 @@ export function showDetails(doc, node, jump, comparison) {
   if (span.operations?.length) tabs.push("模型与工具");
   if (["step", "runner"].includes(span.kind) && doc.info.mode === "full") tabs.push("Messages");
   if (span.error) tabs.push("异常");
+  tabs.push("时间标记");
   if (!tab || !tabs.includes(tab)) {
     if (span.error) tab = "异常";
     else if (tabs.includes("关键对象")) tab = "关键对象";
@@ -342,11 +386,13 @@ export function showDetails(doc, node, jump, comparison) {
     ),
   );
   panel.replaceChildren();
-  if (features.includes(tab)) showCapabilities(doc, tab, panel, comparison, redraw, tree);
+  if (tab === "时间标记") comparison.bookmarks.panel(panel);
+  else if (features.includes(tab)) showCapabilities(doc, tab, panel, comparison, redraw, tree);
   else if (tab === "Agent" || tab === "事件流") {
     showAgent(doc, span, panel, tab, comparison, redraw, tree, openTab);
   } else if (tab === "概览") {
     const time = node.costs;
+    const blocks = node.graph ? intervals(node, false) : null;
     const root = node.taskRoot;
     const modern = doc.info.schema >= 2;
     const pipeline = span.kind === "event" && doc.spans.find((s) => s.kind === "pipeline");
@@ -371,7 +417,23 @@ export function showDetails(doc, node, jump, comparison) {
       回调: span.callback ? "CB" + span.callback : undefined,
       注册时间: span.registered != null ? "+" + duration(span.registered) : undefined,
       等待原因: span.waitReason,
-      快照范围: span.internal && !doc.policy ? "内部调用仅记录时间与调用关系" : undefined,
+      快照范围:
+        omission(span) ||
+        {
+          key: "关键函数",
+          custom: "自定义",
+          watch: "指定局部变量",
+          task: "Task 关联",
+          change: "边界发生变化",
+          error: "异常退出",
+          wait: "异步等待",
+          yield: "业务产出",
+        }[span.snapshot] ||
+        (span.internal && !doc.policy ? "内部调用仅记录时间与调用关系" : undefined),
+      快照采样边界:
+        !span.id && doc.info.sampledEdges != null
+          ? doc.info.sampledEdges + " 次，保留 " + doc.info.retainedEdges + " 次"
+          : undefined,
       归属关系: {
         spawn: "创建任务",
         call: "函数调用",
@@ -399,19 +461,26 @@ export function showDetails(doc, node, jump, comparison) {
       消息结果: span.empty ? "无结果" : undefined,
       开始: "+" + duration(span.start),
       结束: span.end == null ? "进行中" : "+" + duration(span.end),
-      总耗时: duration(time.total),
+      [doc.clock ? "扣除后耗时（估算）" : "总耗时"]: duration(time.total),
+      实测总耗时: doc.clock && !span.id ? duration(doc.info.duration + doc.clock.cost) : undefined,
       字段快照开销:
         span.kind === "event" && doc.info.snapshotUs ? duration(doc.info.snapshotUs) : undefined,
       [modern ? "自身执行" : "推算自身耗时"]:
         span.kind !== "event" ? duration(time.self) : undefined,
       "本行执行（含隐藏调用）":
         modern && lengthOf(node.active) !== time.self ? duration(lengthOf(node.active)) : undefined,
-      子调用覆盖: time.calls ? duration(time.calls) : undefined,
+      下级执行: blocks?.child.length ? duration(lengthOf(blocks.child)) : undefined,
+      下级调用覆盖: time.calls ? duration(time.calls) : undefined,
+      本行快照开销: blocks?.overhead.length ? duration(lengthOf(blocks.overhead)) : undefined,
+      未记录时长: blocks?.unrecorded.length ? duration(lengthOf(blocks.unrecorded)) : undefined,
       子树执行并集:
         modern && (span.kind !== "event" || doc.info.schema < 3) && node.children.length
           ? duration(lengthOf(folded(node)))
           : undefined,
-      异步等待: modern && time.waiting ? duration(time.waiting) : undefined,
+      "Task 直接挂起": modern && time.waiting ? duration(time.waiting) : undefined,
+      "Task 传递挂起": blocks?.waitingChild.length
+        ? duration(lengthOf(blocks.waitingChild))
+        : undefined,
       "Yield 暂停": span.pauses.length
         ? duration(time.paused) + " · " + (span.yields ?? span.pauses.length) + " 次"
         : undefined,
@@ -449,21 +518,13 @@ export function showDetails(doc, node, jump, comparison) {
       路由配置: span.profile,
       路由完成: span.routed != null ? "+" + duration(span.routed) : undefined,
       进入管道: span.dispatched != null ? "+" + duration(span.dispatched) : undefined,
-      结束原因: span.reason,
+      结束原因: span.kind === "event" && doc.info.earlyStop ? undefined : span.reason,
       "Trace ID": doc.info.trace,
       "会话 ID": doc.info.session,
     };
     for (const [name, value] of Object.entries(fields))
       if (value != null) panel.append(tree(name, value));
-    if (span.kind === "event" && doc.policy) {
-      panel.append(
-        tree("快照字节", doc.info.snapshotBytes),
-        tree("追踪对象数", doc.info.objectCount),
-      );
-      if (Object.keys(doc.info.omissions).length)
-        panel.append(tree("缺失项与次数", doc.info.omissions));
-      panel.append(tree("采集设置", configuration(doc.policy)));
-    }
+    if (span.kind === "event" && doc.policy) captureSummary(panel, doc);
     if (span.waits?.length)
       panel.append(
         tree(
@@ -493,7 +554,9 @@ export function showDetails(doc, node, jump, comparison) {
     for (const [name, before, after] of changes)
       panel.append(tree(name, { Before: before, After: after }));
   } else if (tab === "参数与返回值") {
-    if (doc.policy) {
+    if (doc.policy && omission(span)) {
+      panel.append(el("p", "muted", omission(span)));
+    } else if (doc.policy) {
       const opts = new Set(doc.policy.options);
       const line = (label, value, w) => {
         const bar = el("div", "object-actions");

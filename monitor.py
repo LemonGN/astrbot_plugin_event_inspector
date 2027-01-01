@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import sys
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 import astrbot
@@ -24,13 +24,17 @@ def callback_code(fn):
     return getattr(fn, "__code__", None)
 
 
-def annotate(span, code):
-    path = code.co_filename
-    span["file"] = (
+@lru_cache(maxsize=1024)
+def source_path(path):
+    return (
         "astrbot/" + path[len(CORE) :]
         if path.startswith(CORE)
         else "plugins/" + path[len(PLUGINS) :]
     )
+
+
+def annotate(span, code):
+    span["file"] = source_path(code.co_filename)
     span["line"] = code.co_firstlineno
 
 
@@ -147,8 +151,6 @@ class Monitor:
             task = asyncio.current_task()
             if (
                 self.owner.enabled
-                and self.owner.policy.monitor
-                and "core" in self.owner.policy.options
                 and code.co_name in PLATFORM_CALLS
                 and "/platform/" in path
             ):
@@ -168,15 +170,6 @@ class Monitor:
                     annotate(previous, code)
                 return
             name = code.co_qualname
-            plugin = (
-                path[len(PLUGINS) :].split("/", 1)[0]
-                if path.startswith(PLUGINS)
-                else None
-            )
-            if not trace.policy.includes(
-                code, plugin, "/builtin_stars/" in path, frame
-            ):
-                return
             if task is None and previous is None:
                 # A callback inherits the context of its registration. Check the
                 # actual completion handle before connecting it to that point.
@@ -348,7 +341,7 @@ class Monitor:
             and id(frame) in clock.wrapped
         ):
             wrapped = clock.executing.get(asyncio.current_task())
-            if wrapped:
+            if wrapped and trace.objects.captures(wrapped):
                 trace.objects.frame(wrapped, frame, "out")
         if entry:
             span, previous, active = entry
@@ -404,11 +397,8 @@ class Monitor:
                         trace.observe_agent("yielded", span, sys._getframe(1).f_locals)
                     if code.co_flags & inspect.CO_GENERATOR:
                         trace.output(span, value, "yield")
-                    if len(span["pauses"]) < 4096:
-                        span["pauses"].append({"start": trace.now(), "end": None})
-                        span["yields"] = len(span["pauses"])
-                    else:
-                        trace.limited = True
+                    span["pauses"].append({"start": trace.now(), "end": None})
+                    span["yields"] = len(span["pauses"])
                 return
             clock.park(task)
         except Exception:

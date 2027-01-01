@@ -12,11 +12,13 @@ import traceback
 import zlib
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from feature_driver import check_features
 from mcp.types import CallToolResult, TextContent
+from snapshot_checks import check_snapshots
 
+from astrbot.api.web import bind_request_context
 from astrbot.core import LogBroker, db_helper
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.run_context import ContextWrapper
@@ -25,6 +27,7 @@ from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.astr_agent_runtime.main_session import MainAgentSession
 from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
+from astrbot.core.db.po import Conversation
 from astrbot.core.message.components import Plain
 from astrbot.core.pipeline.scheduler import PipelineScheduler
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -72,6 +75,11 @@ async def _prepare_turn(self, turn, build_config):
     e = turn.input.event
     req = e.get_extra("provider_request") or e.request_llm(prompt=e.message_str)
     req.system_prompt = "Test"
+    if hasattr(e, "test_history"):
+        req.conversation = Conversation(
+            "lab", "u", "legacy", json.dumps(e.test_history)
+        )
+        req.contexts = e.test_history
     lab = getattr(e, "lab_tool", None)
     provider = fake_provider(bool(lab))
     if type(e).__name__ == "AgentWakeupEvent":
@@ -183,6 +191,124 @@ def plugin(core):
         for api in core.star_context.registered_web_apis
         if api[0] == f"/{PLUGIN}/state"
     )
+
+
+async def check_preferences(monitor):
+    admin = monitor.context.get_config()["dashboard"]["username"]
+
+    async def save(patch, username=admin):
+        with bind_request_context(
+            NS(username=username, json=AsyncMock(return_value=patch))
+        ):
+            return (await monitor.save_preferences()).status_code
+
+    assert await save({"dock": "right"}, None) == 403
+    assert await save({"dock": "right", "right": 0.45, "treeWidth": 300}) == 200
+    assert (
+        await save({"listHidden": True, "showTasks": False, "layout": "tasks"}) == 200
+    )
+    for patch in (
+        {"dock": "wide"},
+        {"treeWidth": True},
+        {"right": 1.1},
+        {"hidden": 1},
+        {"user": "private", "dock": "bottom"},
+    ):
+        assert await save(patch) == 400
+    with bind_request_context(NS(username=admin, query={})):
+        state = json.loads((await monitor.state()).body)
+        assert state["preferences"] == {
+            "dock": "right",
+            "right": 0.45,
+            "treeWidth": 300,
+            "listHidden": True,
+            "showTasks": False,
+            "layout": "tasks",
+        }
+    with bind_request_context(NS(username=admin, query={"version": state["version"]})):
+        assert "preferences" not in json.loads((await monitor.state()).body)
+    assert await save({"treeWidth": None}) == 200
+    print("VIEW_PREFERENCES_OK")
+
+
+async def check_settings(monitor):
+    admin = monitor.context.get_config()["dashboard"]["username"]
+
+    async def post(enabled, mode, **kwargs):
+        body = dict(enabled=enabled, mode=mode, **kwargs)
+        with bind_request_context(
+            NS(username=admin, json=AsyncMock(return_value=body), query={})
+        ):
+            response = await monitor.capture()
+            return response.status_code, json.loads(response.body)
+
+    config = {
+        "scope": "custom",
+        "includeKey": True,
+        "history": "recent",
+        "recent": 7,
+        "options": ["event", "messages", "plugins"],
+        "truncateText": False,
+        "textLimit": 8888,
+        "once": True,
+        "user": "test",
+    }
+    code, state = await post(False, "custom", config=config)
+    assert code == 200 and not state["enabled"]
+    saved = state["config"]
+    assert all(saved[k] == v for k, v in config.items())
+    for key, value, hint in (
+        ("recent", 0, "历史条数"),
+        ("limit", 1, "快照池"),
+        ("objects", 257, "对象数"),
+        ("truncateText", 1, "截断长文本"),
+        ("textLimit", True, "文本长度"),
+        ("textLimit", 0, "文本长度"),
+        ("textLimit", 6000001, "文本长度"),
+        ("locals", ["bad"], "局部变量"),
+        ("new_option", False, "不支持的字段"),
+    ):
+        code, error = await post(False, "custom", config={**config, key: value})
+        assert code == 400 and hint in str(error), error
+        assert monitor.inspector.policy.export() == saved
+    for enabled in (True, False):
+        code, state = await post(enabled, "custom")
+        assert code == 200 and state["enabled"] is enabled and state["config"] == saved
+    code, state = await post(False, "learn")
+    assert code == 200 and state["mode"] == "learn"
+    assert state["config"]["truncateText"] and state["config"]["textLimit"] == 4096
+    print("CAPTURE_SETTINGS_API_OK")
+
+
+async def check_bookmarks(monitor, doc):
+    key = doc["info"]["id"]
+    span = next(s for s in doc["spans"] if s.get("out"))
+    admin = monitor.context.get_config()["dashboard"]["username"]
+    body = {
+        "event": key,
+        "span": span["id"],
+        "edge": "end",
+        "action": "save",
+        "name": "出口",
+    }
+    with bind_request_context(NS(username=None)):
+        assert (await monitor.bookmark()).status_code == 403
+    with bind_request_context(NS(username=admin, json=AsyncMock(return_value=body))):
+        body["at"] = -1
+        body["seq"] = -1
+        response = await monitor.bookmark()
+        assert response.status_code == 200, response.body
+        (mark,) = json.loads(response.body)["bookmarks"]
+        assert mark["at"] == span["end"] and mark["seq"] == span["out"]["seq"]
+        detail = await monitor.detail(key)
+        assert json.loads(detail.body)["bookmarks"] == [mark]
+        body["name"] = "  "
+        assert (await monitor.bookmark()).status_code == 400
+        body["action"] = "delete"
+        assert json.loads((await monitor.bookmark()).body)["bookmarks"] == []
+        body["span"] = -1
+        assert (await monitor.bookmark()).status_code == 400
+    print("BOOKMARK_API_OK")
 
 
 async def check_isolation(core, tracer, history):
@@ -352,7 +478,12 @@ async def check_policy(core, tracer, history):
     standard = await dispatch(event("/versions", 85))
     assert "PROMPT_301_SENSITIVE" not in str(standard)
     assert any(s["name"].endswith(".<locals>.update") for s in standard["spans"])
-    assert not any(s["name"] == "AstrMessageEvent.set_extra" for s in standard["spans"])
+    assert any(
+        s["name"] == "AstrMessageEvent.set_extra"
+        and s["snapshot"] == "excluded"
+        and "bound" not in s
+        for s in standard["spans"]
+    )
     tracer.configure(True, "custom", {"options": opt, "objects": 1, "once": True})
     capped = await dispatch(event("/versions", 83))
     assert capped["info"]["limited"] and capped["info"]["omissions"].get("对象数量")
@@ -432,6 +563,8 @@ async def main():
     FunctionToolExecutor.execute = fake_tool
     monitor = plugin(core)
     tracer, history = monitor.inspector, monitor.history
+    await check_settings(monitor)
+    await check_preferences(monitor)
     worker = asyncio.create_task(core.event_bus.dispatch(), name="event_bus")
     await asyncio.sleep(0)
     original = PipelineScheduler.execute
@@ -469,6 +602,7 @@ async def main():
     try:
         await check_isolation(core, tracer, history)
         await check_policy(core, tracer, history)
+        await check_snapshots(core, tracer, history, event)
         FunctionToolExecutor.execute = real_executor
         await check_agents(core, tracer, history)
         await check_features(core, tracer, history, event, fake_provider)
@@ -562,7 +696,7 @@ async def main():
         assert qq["spans"][0]["queued"] <= qq["spans"][0]["dequeued"]
         print("PLATFORM_OK")
         tracer.configure(True, "basic")
-        assert tracer.monitor.tool is None
+        assert tracer.monitor.tool is not None
         paused = event("/stalled", 20)
         paused.entered = asyncio.Event()
         core.event_queue.put_nowait(paused)
@@ -580,6 +714,17 @@ async def main():
         assert len(docs) == len(msgs) + 1
         assert not history.failures
         for doc in docs:
+            ranges = doc["snapshotRanges"]
+            assert doc["info"]["snapshotUs"] == sum(
+                r["end"] - r["start"] for r in ranges
+            )
+            previous = 0
+            for r in ranges:
+                owner = doc["spans"][r["owner"]]
+                assert previous <= r["start"] <= r["end"] <= doc["info"]["duration"]
+                assert owner["start"] <= r["start"] and owner["end"] >= r["end"]
+                assert all(b <= r["start"] or a >= r["end"] for a, b in owner["active"])
+                previous = r["end"]
             print(
                 "EVENT",
                 doc["info"]["message"],
@@ -627,15 +772,36 @@ async def main():
                     zlib.compress(json.dumps(legacy).encode()),
                 ),
             )
+        assert any(doc["snapshotRanges"] for doc in docs)
+        await check_bookmarks(
+            monitor, next(doc for doc in docs if doc["snapshotRanges"])
+        )
+        key = docs[0]["info"]["id"]
+        history.bookmarks(key, (0, "start", 0, None, "开始"))
+        history.bookmarks(key, (0, "start", 0, None, "改名"))
+        assert len(history.bookmarks(key)) == 1
+        assert not history.bookmarks("legacy")
         assert (await core.plugin_manager.reload(PLUGIN))[0]
         new = plugin(core)
         assert len(new.history.index) == len(docs) + 2
         assert new.history.read("legacy") == legacy
+        assert new.history.bookmarks(key)[0]["name"] == "改名"
+        assert new.history.bookmarks(key, (0, "start", 0, None, None)) == []
+        new.history.bookmarks(key, (0, "start", 0, None, "随记录清理"))
         for doc in docs:
             assert new.history.read(doc["info"]["id"]) == doc
         await new.history.clear()
+        admin = new.context.get_config()["dashboard"]["username"]
+        with bind_request_context(NS(username=admin, query={})):
+            prefs = json.loads((await new.state()).body)["preferences"]
+            assert (
+                prefs["listHidden"]
+                and prefs["dock"] == "right"
+                and prefs["treeWidth"] is None
+            )
+            print("VIEW_PREFERENCES_RELOAD_OK")
         with sqlite3.connect(history.path) as conn:
-            for table in ("events", "span_pages"):
+            for table in ("events", "span_pages", "bookmarks"):
                 assert conn.execute(f"select count(*) from {table}").fetchone()[0] == 0
         print("CORE_OK", flush=True)
     finally:
@@ -646,7 +812,7 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(asyncio.wait_for(main(), timeout=65))
+        asyncio.run(asyncio.wait_for(main(), timeout=115))
     except BaseException:
         traceback.print_exc()
         os._exit(1)

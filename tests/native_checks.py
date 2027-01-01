@@ -51,7 +51,7 @@ def invariants(doc):
                 assert parser.get("restricted") and "preview" not in str(
                     doc["pool"][parser["bound"]]
                 )
-        assert info["monitoring"] == (info["mode"] == "full")
+        assert info["monitoring"]
         bus = one(doc, "EventBus.dispatch")
         pipeline = one(doc, "PipelineScheduler.execute")
         done = one(doc, "EventBus._on_task_done")
@@ -274,8 +274,11 @@ def runner(doc):
 def hooks(doc):
     span = one(doc, "Probe.request")
     assert span["hook"] == "OnLLMRequestEvent"
-    assert doc["pool"][span["args"]]["args"][0]["prompt"] == "before"
-    assert doc["pool"][span["argsAfter"]]["args"][0]["prompt"] == "changed"
+    assert doc["pool"][doc["pool"][span["args"]]["args"][0]["$v"]]["prompt"] == "before"
+    assert (
+        doc["pool"][doc["pool"][span["argsAfter"]]["args"][0]["$v"]]["prompt"]
+        == "changed"
+    )
     assert visible_parent(doc, span)["name"] == "Probe.probe"
     assert one(doc, "Probe.tool")["task"] != span["task"]
 

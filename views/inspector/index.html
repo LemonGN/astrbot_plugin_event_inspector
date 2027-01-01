@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="./objects.css" />
     <link rel="stylesheet" href="./agent.css" />
     <link rel="stylesheet" href="./capabilities.css" />
+    <link rel="stylesheet" href="./bookmarks.css" />
   </head>
   <body>
     <header>
@@ -31,13 +32,6 @@
       </button>
       <span id="status" role="status">连接中</span>
       <div class="spacer"></div>
-      <select id="mode" aria-label="采集内容" title="切换后对新事件生效">
-        <option value="basic">轻量追踪</option>
-        <option value="standard">消息调试</option>
-        <option value="learn" selected>学习模式</option>
-        <option value="full">Agent 调试</option>
-        <option value="custom">自定义</option>
-      </select>
       <button id="configure" hidden>追踪设置</button>
       <button id="capture" class="primary" disabled>开始追踪</button>
       <button id="clear" disabled>清空</button>
@@ -161,9 +155,11 @@
             <div class="actions">
               <button id="expand">展开全部</button><button id="collapse">折叠</button>
             </div>
+            <button id="view-settings">视图设置</button>
             <div class="actions reference">
-              <button id="pin" disabled>设为基准</button>
-              <button id="unpin" aria-label="清除基准" hidden></button>
+              <button id="add-bookmark" disabled>＋标记</button>
+              <button id="rename-bookmark" hidden>重命名</button>
+              <button id="delete-bookmark" hidden title="删除选中的时间标记 (Delete)">删除</button>
             </div>
             <div class="actions zoom">
               <button id="out" title="缩小时间轴" aria-label="缩小时间轴">−</button>
@@ -171,7 +167,13 @@
               <button id="in" title="放大时间轴" aria-label="放大时间轴">+</button>
             </div>
             <div id="focus" hidden>
-              <select id="target" aria-label="关注对象"></select>
+              <label
+                id="target-label"
+                for="target"
+                title="选择本次追踪中的一个实例。调用树标出它的变化，关键对象面板显示时间指针所在边界的状态。"
+                >观察对象</label
+              >
+              <select id="target" aria-label="观察对象"></select>
               <button class="link" id="path" title="清除字段关注" hidden></button>
               <label><input id="changed" type="checkbox" />只看变化</label>
               <label><input id="errors" type="checkbox" />只看异常</label>
@@ -186,10 +188,18 @@
               ><button id="watch-count" class="link" hidden></button>
             </div>
             <div id="legend">
-              <span><i class="active"></i>执行</span>
-              <span><i class="child"></i>子调用</span>
-              <span><i class="pause"></i>yield 暂停</span>
-              <span><i class="wait"></i>异步等待</span>
+              <span><i class="active"></i>自身执行</span>
+              <span title="同一 Task 内执行同步或异步下级函数"><i class="child"></i>下级调用</span>
+              <span title="生成器已交出结果，Task 仍在运行"><i class="pause"></i>yield 暂停</span>
+              <span title="轮廓内留白表示 Task 挂起。悬停可查看时长和已知原因"
+                ><i class="wait"></i>Task 挂起</span
+              >
+              <span id="cost-legend" title="采集对象快照的实测时间"
+                ><i class="overhead"></i>追踪开销</span
+              >
+              <span title="本行缺少计时数据，无法判断该时段的运行状态"
+                ><i class="unrecorded"></i>未记录</span
+              >
               <span id="hint">折叠后显示子树执行并集</span>
             </div>
           </div>
@@ -223,48 +233,173 @@
         </section>
       </article>
     </main>
+    <dialog id="view-dialog" aria-labelledby="view-heading">
+      <h2 id="view-heading">视图设置</h2>
+      <fieldset>
+        <legend>置顶轨道</legend>
+        <label class="switch-option">
+          显示事件循环轨道
+          <input id="show-tasks" type="checkbox" role="switch" aria-describedby="task-note" />
+        </label>
+        <small id="task-note">竖线表示 Task 切换，留白表示未观测到任务执行。</small>
+        <small>悬停高亮同一任务的所有时段，点击定位任务行。</small>
+        <label class="switch-option">
+          显示快照采集轨道
+          <input id="show-costs" type="checkbox" role="switch" aria-describedby="track-note" />
+        </label>
+        <small id="track-note">在标尺下方汇总采集时间，保留各行原有的灰色斜纹。</small>
+      </fieldset>
+      <fieldset>
+        <legend>时间轴</legend>
+        <label class="switch-option">
+          扣除快照采集时间
+          <input
+            id="exclude-snapshots"
+            type="checkbox"
+            role="switch"
+            aria-describedby="cost-note"
+          />
+        </label>
+        <small>从所有行移除实测采集区间。仅调整视图，追踪仍会采集快照。</small>
+        <small>网络等待可能与采集重叠，扣除后的耗时仅供估算。</small>
+      </fieldset>
+      <p id="cost-note" class="muted"></p>
+      <form method="dialog"><button class="primary">完成</button></form>
+    </dialog>
+    <dialog id="bookmark-dialog" aria-labelledby="bookmark-heading">
+      <h2 id="bookmark-heading"></h2>
+      <p id="bookmark-source"></p>
+      <form id="bookmark-form">
+        <input id="bookmark-name" type="text" required maxlength="256" aria-label="标记名称" />
+        <span id="bookmark-error" class="error" role="alert"></span>
+        <div class="actions">
+          <button type="button" id="bookmark-cancel">取消</button>
+          <button class="primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="bookmark-chooser" aria-labelledby="chooser-heading">
+      <h2 id="chooser-heading">选择时间标记</h2>
+      <div id="bookmark-options"></div>
+      <form method="dialog"><button>关闭</button></form>
+    </dialog>
     <dialog id="settings">
       <form id="capture-form">
         <div class="line">
           <h2>追踪设置</h2>
-          <select id="preset" aria-label="采集预设"></select
-          ><small id="estimate"></small>
+          <label
+            >采集预设
+            <select id="preset"></select
+          ></label>
+          <small id="estimate"></small>
         </div>
         <div class="settings-body">
           <fieldset>
-            <legend>匹配范围 · 留空表示全部</legend>
+            <legend>消息筛选 · 留空表示全部</legend>
             <div class="scope">
               <input id="scope-user" placeholder="用户 ID" maxlength="160" />
               <input id="scope-group" placeholder="群组 ID" maxlength="160" />
               <input id="scope-platform" placeholder="平台实例 ID" maxlength="160" />
-              <input id="scope-plugin" placeholder="第三方插件目录名" maxlength="160" />
             </div>
             <label><input id="once" type="checkbox" />仅下一条匹配消息</label>
           </fieldset>
-          <div id="choices"></div>
           <fieldset>
-            <legend>指定局部变量 · 仅采集函数边界</legend>
-            <textarea
-              rows="2"
-              id="locals"
-              placeholder="每行一个，例如 MyPlugin.hello:count"
-            ></textarea>
-            <small>请勾选对应的函数范围。变量按调用分别记录。</small>
+            <legend>快照采集范围</legend>
+            <label
+              ><input
+                id="key-scope"
+                name="snapshot-scope"
+                type="radio"
+                value="key"
+              />关键函数（推荐）</label
+            >
+            <label
+              ><input
+                id="custom-scope"
+                name="snapshot-scope"
+                type="radio"
+                value="custom"
+              />自定义</label
+            >
+            <p id="scope-hint"></p>
+            <div id="custom-source" hidden>
+              <div id="sources"></div>
+              <label
+                >插件目录
+                <input id="scope-plugin" placeholder="留空匹配所有第三方插件" maxlength="160"
+              /></label>
+              <div id="specials"></div>
+              <label><input id="include-key" type="checkbox" />同时采集范围外的关键函数</label>
+              <button type="button" class="link" id="all-sources">全部采集</button>
+            </div>
           </fieldset>
+          <div id="choices">
+            <fieldset>
+              <legend>函数信息</legend>
+              <div id="function-data"></div>
+              <details id="named-locals">
+                <summary>指定局部变量</summary>
+                <textarea
+                  rows="2"
+                  id="locals"
+                  aria-label="指定局部变量"
+                  placeholder="每行一个，例如 MyPlugin.hello:count"
+                ></textarea>
+                <small>最多 16 项。匹配的函数会在入口和出口采样，也会遵循内容权限。</small>
+              </details>
+            </fieldset>
+            <fieldset>
+              <legend>关键对象</legend>
+              <div id="object-fields"></div>
+            </fieldset>
+            <fieldset>
+              <legend>Agent 运行过程</legend>
+              <div id="agent-fields"></div>
+            </fieldset>
+            <fieldset>
+              <legend>内容权限</legend>
+              <div id="permissions"></div>
+              <div id="history-options">
+                <label
+                  >上下文范围
+                  <select id="history-scope">
+                    <option value="turn">仅本轮 Messages（推荐）</option>
+                    <option value="recent">本轮和最近 N 条历史</option>
+                    <option value="all">本轮和全部历史</option>
+                  </select>
+                </label>
+                <label id="recent-label" hidden
+                  >历史条数 <input id="recent-count" type="number" min="1" max="512" required
+                /></label>
+                <p>
+                  按每个 Turn 识别已有历史，保留本轮输入、工具往返和回复。历史范围独立于函数范围。
+                </p>
+              </div>
+            </fieldset>
+          </div>
           <fieldset>
-            <legend>单条记录上限</legend>
+            <legend>快照预算 · 每条记录</legend>
             <label>对象数 <input type="number" id="maximum" min="1" max="256" required /></label>
             <label
-              >快照字节 <input type="number" id="limit" min="65536" max="6000000" required
+              >快照池字节 <input type="number" id="limit" min="65536" max="6000000" required
             /></label>
+            <div>
+              <label><input id="truncate-text" type="checkbox" />截断长文本</label>
+              <label
+                >每段最多保留
+                <input type="number" id="text-limit" min="1" max="6000000" required /> 个字符</label
+              >
+            </div>
+            <small>关闭后，普通文本仍受快照池预算限制。媒体数据仅保留类型和长度。</small>
           </fieldset>
           <p>
             新设置只影响新消息。正文、提示词、工具结果和局部变量可能包含私人内容。关闭正文权限时，来源不明的字符串也会隐藏。
           </p>
         </div>
         <div class="line footer">
-          <button id="cancel-settings" type="button">取消</button
-          ><button id="apply" type="submit" class="primary">开始追踪</button>
+          <span id="settings-error" class="error" role="alert" hidden></span>
+          <button id="cancel-settings" type="button">取消</button>
+          <button id="apply" type="submit" class="primary">保存设置</button>
         </div>
       </form>
     </dialog>

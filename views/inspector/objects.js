@@ -1,7 +1,9 @@
 import { $, el, button, select, duration } from "./ui.js";
+import { objectGroups } from "./settings.js";
 import { axis, onProject, place } from "./axis.js";
 import {
   gap,
+  omission,
   missing,
   reference,
   invalid,
@@ -20,16 +22,21 @@ import {
 function textValue(doc, value) {
   const title = caption(doc, value);
   const type =
-    invalid(value) || value == null || value === missing
-      ? "none"
-      : reference(value) || value?.$type
-        ? "instance"
-        : value?.$enum
-          ? "enum"
-          : typeof value;
+    value?.$state === "已截断" && typeof value.preview === "string"
+      ? "string"
+      : invalid(value) || value == null || value === missing
+        ? "none"
+        : reference(value) || value?.$type
+          ? "instance"
+          : value?.$enum
+            ? "enum"
+            : typeof value;
   if (title.length < 130) return el("span", "value " + type, title);
   const box = el("details", "value " + type);
-  box.append(el("summary", "", title.slice(0, 110) + "…"), el("pre", "", title));
+  box.append(el("summary", "", title.slice(0, 110) + "…"));
+  box.ontoggle = () => {
+    if (box.open && box.childElementCount === 1) box.append(el("pre", "", title));
+  };
   return box;
 }
 function where(doc, p) {
@@ -101,22 +108,47 @@ export function explorer(redraw, go) {
       $("changed").checked = $("errors").checked = false;
       $("find").value = "";
       $("hits").textContent = "";
-      $("level").value = "key";
     }
     if (!doc.policy) return;
     points = boundaries(doc);
-    const options = doc.objects.map((o) => new Option(objectName(doc, o.id), o.id));
-    $("target").replaceChildren(...options);
-    if (!target && options.length)
+    const options = new Map();
+    const labels = new Map(),
+      observed = new Set();
+    for (const p of points) {
+      const edge = doc.spans[p.id][p.edge === "start" ? "in" : "out"];
+      for (const [id, ref] of Object.entries(edge?.versions ?? {})) {
+        observed.add(+id);
+        if (labels.has(id) || doc.objects[+id - 1]?.group !== "skill") continue;
+        const name = doc.pool[ref]?.name;
+        if (typeof name === "string") labels.set(id, name);
+      }
+    }
+    for (const [title] of [...objectGroups, ["其他对象"]]) {
+      const group = el("optgroup");
+      group.label = title;
+      options.set(title, group);
+    }
+    // A discarded temporary snapshot can discover an instance without
+    // ever publishing a selectable version.
+    const selectable = doc.objects.filter((o) => observed.has(o.id));
+    for (const o of selectable) {
+      const title = objectGroups.find(([, g]) => Object.hasOwn(g, o.group))?.[0] || "其他对象";
+      const name = labels.get(String(o.id));
+      options
+        .get(title)
+        .append(new Option(objectName(doc, o.id) + (name ? " · " + name : ""), o.id));
+    }
+    $("target").replaceChildren(...[...options.values()].filter((g) => g.childElementCount));
+    if (!target && selectable.length)
       target = {
-        id: doc.objects.find((o) => o.group === "event")?.id ?? doc.objects[0].id,
+        id: selectable.find((o) => o.group === "event")?.id ?? selectable[0].id,
         path: [],
       };
-    $("target").hidden = !target;
+    $("target-label").hidden = $("target").hidden = !target;
     syncTarget();
     delta = target ? deltas(doc, target) : [];
   }
-  function visible() {
+  function visible(measured = doc) {
     if (!doc?.policy) return null;
     const filter = $("changed").checked,
       errors = $("errors").checked,
@@ -128,18 +160,21 @@ export function explorer(redraw, go) {
     const creators = new Set(
       (doc.links || []).filter((l) => l.kind === "task").map((l) => l.source),
     );
-    for (const s of doc.spans) {
+    // Keep the key-function filter stable when a wait overlaps sampling.
+    for (const s of measured.spans) {
       const changed = delta[s.id] > 0,
         failed = ["error", "cancelled", "rejected"].includes(s.state);
       if ((filter && !changed) || (errors && !failed)) continue;
       const key =
+        s.keyCall ||
+        ["key", "watch", "change", "task", "wait", "yield"].includes(s.snapshot) ||
         changed ||
         failed ||
         creators.has(s.id) ||
         evidence.has(s.id) ||
         s.taskRoot ||
         s.waitReason ||
-        s.waits.some(([a, b]) => (b ?? doc.info.duration) - a > 1000);
+        s.waits.some(([a, b]) => (b ?? measured.info.duration) - a > 1000);
       if (!filter && !errors && level !== "all" && s.internal && !(level === "key" && key))
         continue;
       if (s.helper && !$("helpers").checked) continue;
@@ -160,9 +195,19 @@ export function explorer(redraw, go) {
     const count = delta[s.id];
     row.dataset.delta = count == null ? "unknown" : count ? "changed" : "same";
     if (count === 0) return;
-    const badge = el("span", "delta", count == null ? "?" : "Δ " + count);
+    const truncated = [s.in, s.out].some((e) => e?.versions?.[target.id] === 0);
+    const reason = omission(s);
+    const badge = el(
+      "span",
+      "delta",
+      count == null ? (truncated ? "!" : reason ? "—" : "?") : "Δ " + count,
+    );
     badge.title =
-      pathName(doc, target) + (count == null ? " · 缺少可比较的边界" : " · 入口与出口发生变化");
+      pathName(doc, target) +
+      " · " +
+      (truncated
+        ? "快照预算不足"
+        : reason || (count == null ? "缺少可比较的边界" : "入口与出口发生变化"));
     name.append(badge);
   }
   function watchButton(w) {
@@ -179,16 +224,15 @@ export function explorer(redraw, go) {
     const key = JSON.stringify(path);
     const chosen = target.path?.length && path.every((k, i) => target.path[i] === k);
     const open = expanded.get(key) ?? (chosen || node.count > 0);
-    const label = button((node.children.length ? (open ? "▾ " : "▸ ") : "") + node.key, "key", () =>
-      focus({ id: target.id, path }),
-    );
-    label.title = "关注此字段 · 按每次调用的入口和出口高亮";
+    const name = el("div", "field-name");
+    const label = button(node.key, "key", () => focus({ id: target.id, path }));
+    const state = { added: "新增", removed: "删除", edited: "修改" }[node.change];
+    label.title = (state ? state + " · " : "") + "关注此字段 · 按每次调用的入口和出口高亮";
+    if (state) label.setAttribute("aria-label", node.key + " · " + state);
     if (chosen && path.length === target.path.length) item.classList.add("focused");
     if (node.change) item.dataset.change = node.change;
-    item.append(
-      el("b", "symbol", { added: "+", removed: "−", edited: "~" }[node.change] || ""),
-      label,
-    );
+    name.append(label);
+    item.append(name);
     const curr = textValue(doc, data);
     if (reference(data)) {
       const ref = button(curr.textContent, "link instance", () =>
@@ -210,11 +254,12 @@ export function explorer(redraw, go) {
       expanded.set(key, children.hidden);
       children.hidden = !children.hidden;
       toggle.textContent = children.hidden ? "▸" : "▾";
+      toggle.setAttribute("aria-expanded", String(!children.hidden));
       if (!children.hidden && !children.childNodes.length) fill();
     });
     toggle.setAttribute("aria-label", "展开或折叠 " + node.key);
-    label.textContent = node.key;
-    item.insertBefore(toggle, label);
+    toggle.setAttribute("aria-expanded", String(!!open));
+    name.prepend(toggle);
     function fill() {
       for (const c of node.children) rowTree(children, c, [...path, c.key], depth + 1, filter);
     }
@@ -227,6 +272,7 @@ export function explorer(redraw, go) {
       root.append(el("p", "muted", "本条记录没有采集对象。"));
       return;
     }
+    comparison.bookmarks.selector(root);
     const head = el("div", "object-actions");
     const first = points.find((p) => valueAt(doc, target, p) !== gap);
     const cursor = comparison.current?.point;
@@ -292,12 +338,13 @@ export function explorer(redraw, go) {
         !p || p.at == null
           ? "调用尚未结束"
           : valueAt(doc, origin, p)?.$v === 0
-            ? "快照已截断"
-            : p.seq == null
-              ? "该边界没有采样"
-              : first && p.seq < first.seq
-                ? "此时尚未发现该对象"
-                : "此时未观测到该对象";
+            ? "快照池剩余空间不足，未保存该版本"
+            : omission(doc.spans[p.id]) ||
+              (p.seq == null
+                ? "该边界没有采样"
+                : first && p.seq < first.seq
+                  ? "此时尚未发现该对象"
+                  : "此时未观测到该对象");
       root.append(el("p", "muted", invalid(right) ? why(b) : "基准不可比较 · " + why(a)));
       if (invalid(right)) return;
     }
@@ -305,25 +352,10 @@ export function explorer(redraw, go) {
     root.append(
       el(
         "div",
-        "type-legend",
-        objectName(doc, target.id) +
-          " · " +
-          (comparing ? "Δ " + diff.count + " 条路径 · + 新增  ~ 修改  − 删除" : "当前值") +
-          " · 点击字段名关注，点击三角展开",
+        "object-caption",
+        objectName(doc, target.id) + " · " + (comparing ? diff.count + " 条路径有变化" : "当前值"),
       ),
     );
-    const legend = el("span", "types");
-    for (const [type, title] of Object.entries({
-      string: "字符串",
-      number: "数字",
-      boolean: "布尔",
-      none: "None",
-      object: "容器",
-      instance: "对象",
-      enum: "枚举",
-    }))
-      legend.append(el("span", "value " + type, title));
-    root.lastElementChild.append(legend);
     const box = el("div", "single-tree");
     for (const child of diff.children) rowTree(box, child, [child.key], 0, comparing && only);
     if (!box.childNodes.length) box.append(el("p", "muted", "没有符合条件的字段"));
@@ -352,6 +384,7 @@ export function explorer(redraw, go) {
           button(where(doc, p), "link", () => jump(w, p)),
           textValue(doc, p.value),
         );
+        if (p.afterGap) line.append(el("small", "muted", "采样间隔后首次观测到变化"));
         if (p.previous !== undefined)
           line.append(el("span", "old", "←"), textValue(doc, p.previous));
         root.append(line);
@@ -364,7 +397,7 @@ export function explorer(redraw, go) {
     if (!watches.length || folded) return;
     const strip = el("div", "watch-strip");
     for (const w of watches) {
-      const series = changes(doc, w, points);
+      const series = changes(doc, w, points, true);
       const row = el("div", "watch-row"),
         name = el("div", "names"),
         track = el("div", "track");

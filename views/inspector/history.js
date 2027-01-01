@@ -14,7 +14,17 @@ export function caption(doc, v) {
   if (v === gap || v === undefined) return "未观测";
   if (v === missing) return "字段缺失";
   if (v === null) return "None";
-  if (v?.$state) return [v.$type, v.$state, v.preview].filter(Boolean).join(" · ");
+  if (v?.$state === "已截断" && typeof v.preview === "string") return JSON.stringify(v.preview);
+  if (v?.$state)
+    return [
+      v.$type,
+      v.$state,
+      v.count && v.count + " 条",
+      v.length != null && v.length + " " + v.unit,
+      v.preview,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   if (reference(v)) return objectName(doc, v.$id) + (v.$v === 0 ? " · 已截断" : "");
   if (v?.$enum) return v.$enum + "." + v.name;
   if (Array.isArray(v)) return "list (" + v.length + ")";
@@ -129,24 +139,34 @@ export function deltas(doc, watch) {
     return diff.count || (diff.unknown ? null : 0);
   });
 }
-export function changes(doc, watch, points = boundaries(doc)) {
+export function changes(doc, watch, points = boundaries(doc), includeGaps = false) {
   const result = [];
-  let last, valid;
+  let last,
+    valid,
+    afterGap = false;
   for (const p of points) {
     if (watch.span != null && watch.span !== p.id) continue;
     const value = valueAt(doc, watch, p);
-    if (!result.length && value === gap) continue;
+    // A gap ends the bar in the track. In the history list it is not a
+    // change, and the next observation cannot identify the writer.
+    if (invalid(value)) {
+      afterGap = result.length > 0;
+      if (!includeGaps || !afterGap) continue;
+    }
     if (
       result.length &&
       (same(last, value) ||
         (typeof value === "object" &&
           typeof last === "object" &&
           JSON.stringify(last) === JSON.stringify(value)))
-    )
+    ) {
+      if (!invalid(value)) afterGap = false;
       continue;
-    result.push({ ...p, value, previous: valid });
+    }
+    result.push({ ...p, value, previous: valid, afterGap });
     if (!invalid(value)) valid = value;
     last = value;
+    afterGap = invalid(value);
   }
   return result;
 }
@@ -166,4 +186,38 @@ export function pathName(doc, w) {
       .join("") +
     (w.length ? " · 长度" : "")
   );
+}
+
+// Resolve the shared DAG once. Each node only refers to earlier data. Keep
+// instance references intact for the object explorer and field comparisons.
+export function hydrate(doc) {
+  if (doc.poolCodec !== 1) return doc;
+  const pool = [];
+  const child = (v) => (v?.$d != null ? pool[v.$d] : v);
+  const mapping = (v) => Object.fromEntries(Object.entries(v).map(([k, x]) => [k, child(x)]));
+  for (const node of doc.pool) {
+    if (node == null || typeof node !== "object") pool.push(node);
+    else if (Array.isArray(node)) pool.push(node.map(child));
+    else if (node.$blocks) pool.push(node.$blocks.flatMap((r) => pool[r]));
+    else if (node.$base != null) {
+      const copy = { ...pool[node.$base], ...mapping(node.set) };
+      for (const k of node.del ?? []) delete copy[k];
+      pool.push(copy);
+    } else pool.push(mapping(node));
+  }
+  const { poolCodec, ...result } = doc;
+  return { ...result, pool };
+}
+
+export function omission(span) {
+  return {
+    helper: "辅助函数仅记录调用与耗时",
+    excluded: "此函数不在自定义快照范围内",
+    discarded: "入口与出口未发现需要保留的变化，临时快照已释放",
+    off: "未开启函数或对象快照",
+    candidate: "等待函数结束后判定是否保留快照",
+    temporary: "临时快照预算不足",
+    failed: "对象采样失败",
+    incomplete: "追踪结束时函数仍在运行，未保留临时快照",
+  }[span?.snapshot];
 }

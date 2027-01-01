@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { buildTree, folded, intervals, lengthOf } from "../views/inspector/timeline.js";
+import { buildTree, folded, intervals, lengthOf, taskRuns } from "../views/inspector/timeline.js";
 const span = (id, parent, start, end, active, options = {}) => ({
   id,
   parent,
@@ -74,6 +74,60 @@ const doc = {
   spans,
   links: [{ source: 4, target: 6, kind: "task" }],
 };
+// Hidden helpers count, overlapping task claims do not. A task's wait cannot
+// erase another task's work. The yielded caller is never counted twice.
+const periods = (doc) => taskRuns(doc).map(({ start, end, task }) => [start, end, task]);
+assert.deepEqual(periods(doc), [
+  [0, 12, 1],
+  [15, 17, 2],
+  [21, 33, 1],
+  [37, 45, 1],
+]);
+assert.deepEqual(
+  periods({
+    info: { duration: 100 },
+    spans: [
+      span(0, null, 0, 100, [], { task: null }),
+      span(
+        1,
+        0,
+        5,
+        40,
+        [
+          [5, 30],
+          [35, 40],
+        ],
+        { kind: "slice", waits: [[20, 25]] },
+      ),
+      span(
+        2,
+        1,
+        40,
+        null,
+        [
+          [40, 60],
+          [90, null],
+        ],
+        { task: 2, taskRoot: true },
+      ),
+      span(3, 1, 60, 70, [[60, 70]], { task: null, callback: 1 }),
+      span(4, 1, 70, 80, [[70, 80]], { callback: 2 }),
+      span(5, 1, 80, 90, [[80, 90]], { task: 1, taskRoot: true }),
+    ],
+    snapshotRanges: [
+      { start: 0, end: 5, task: 1 },
+      { start: 30, end: 35, task: 1 },
+      { start: 60, end: 70, callback: 1, task: null },
+    ],
+  }),
+  [
+    [0, 20, 1],
+    [25, 40, 1],
+    [40, 60, 2],
+    [80, 90, 1],
+    [90, 100, 2],
+  ],
+);
 for (const helpers of [false, true]) {
   for (const logical of [false, true]) {
     const nodes = buildTree(doc, helpers, logical);
@@ -279,3 +333,185 @@ for (const internal of [true, false]) {
   assert.equal(tree[1].costs.calls, 10);
   assert.deepEqual(folded(tree[1]), [[0, 100]]);
 }
+
+// A yield is a logical parent. Its owning Task can suspend while a consumer
+// runs. Only measured execution and actual overhead can become solid.
+const sample = { start: 12, end: 14, span: 4, edge: "in", owner: 3, task: 1 };
+const example = {
+  info: { schema: 3, duration: 100 },
+  spans: [
+    span(0, null, 0, 100, [], { task: null }),
+    span(
+      1,
+      0,
+      0,
+      100,
+      [
+        [0, 5],
+        [95, 100],
+      ],
+      { taskRoot: true },
+    ),
+    span(
+      2,
+      1,
+      5,
+      95,
+      [
+        [5, 10],
+        [90, 95],
+      ],
+      { pauses: [{ start: 10, end: 90 }] },
+    ),
+    span(
+      3,
+      2,
+      10,
+      90,
+      [
+        [10, 12],
+        [80, 90],
+      ],
+      { relation: "yield" },
+    ),
+    span(
+      4,
+      3,
+      14,
+      80,
+      [
+        [14, 20],
+        [60, 80],
+      ],
+      { waits: [[20, 60]] },
+    ),
+    span(
+      5,
+      4,
+      25,
+      55,
+      [
+        [25, 35],
+        [40, 55],
+      ],
+      { task: 2, taskRoot: true, waits: [[35, 40]] },
+    ),
+  ],
+  snapshotRanges: [sample],
+};
+const calls = buildTree(example);
+const handler = intervals(calls[2], false);
+assert.deepEqual(handler.pause, [
+  [10, 20],
+  [60, 90],
+]);
+assert.deepEqual(handler.waitingChild, [[20, 60]]);
+assert.deepEqual(handler.child, []);
+assert.deepEqual(intervals(calls[1], false).child, [
+  [5, 12],
+  [14, 20],
+  [60, 95],
+]);
+assert.deepEqual(intervals(calls[1], false).overheadChild, [[12, 14]]);
+assert.deepEqual(intervals(calls[3], false).overhead, [[12, 14]]);
+assert.deepEqual(intervals(calls[5], false).wait, [[35, 40]]);
+assert.deepEqual(intervals(calls[5], false).waitingChild, []);
+const summary = intervals(calls[2], true);
+assert.deepEqual(summary.wait, [[20, 60]]);
+assert.deepEqual(summary.active, [
+  [5, 12],
+  [14, 20],
+  [60, 95],
+]);
+assert.deepEqual(summary.overhead, [[12, 14]]);
+assert.deepEqual(summary.pause, []);
+for (const node of calls) {
+  for (const closed of [true, false]) {
+    const blocks = Object.values(intervals(node, closed))
+      .flat()
+      .sort(([a], [b]) => a - b);
+    for (let i = 1; i < blocks.length; i++) assert.ok(blocks[i - 1][1] <= blocks[i][0]);
+  }
+}
+const legacyCosts = buildTree({ ...example, snapshotRanges: undefined });
+for (const closed of [false, true]) {
+  assert.deepEqual(intervals(calls[0], closed).unrecorded, []);
+  assert.deepEqual(intervals(calls[3], closed).unrecorded, []);
+  assert.deepEqual(intervals(legacyCosts[3], closed).unrecorded, [[12, 14]]);
+  // A folded ancestor still knows that its generator yielded over this gap.
+  const parent = intervals(legacyCosts[1], closed);
+  assert.deepEqual(parent.unrecorded, closed ? [] : [[12, 14]]);
+  assert.deepEqual(parent.pause, closed ? [[12, 14]] : []);
+  assert.deepEqual(intervals(legacyCosts[4], closed).unrecorded, []);
+}
+const partial = buildTree({
+  info: { schema: 3, duration: 100 },
+  spans: [
+    span(0, null, 0, null, []),
+    span(1, 0, 10, null, [[20, 30]], { waits: [[40, 60]], pauses: [{ start: 60, end: 70 }] }),
+    span(2, 0, 70, 80, [[70, 80]], { task: 2, taskRoot: true, continuation: 1 }),
+  ],
+});
+assert.deepEqual(intervals(partial[1], false).unrecorded, [
+  [10, 20],
+  [30, 40],
+  [80, 100],
+]);
+assert.deepEqual(intervals(legacyCosts[3], false).overhead, []);
+assert.deepEqual(intervals(legacyCosts[3], false).child, [
+  [14, 20],
+  [60, 80],
+]);
+console.log("Yield, task-wide waits, snapshot overhead and folded intervals passed.");
+
+// Hidden Y1 consumers belong to the dispatcher, not the paused generator.
+const dispatched = buildTree({
+  info: { schema: 3, duration: 100 },
+  spans: [
+    span(0, null, 0, 100, [], { task: null }),
+    span(
+      1,
+      0,
+      0,
+      100,
+      [
+        [0, 5],
+        [95, 100],
+      ],
+      { taskRoot: true },
+    ),
+    span(
+      2,
+      1,
+      5,
+      95,
+      [
+        [5, 10],
+        [90, 95],
+      ],
+      { pauses: [{ start: 10, end: 90 }] },
+    ),
+    span(
+      3,
+      2,
+      10,
+      90,
+      [
+        [10, 12],
+        [14, 90],
+      ],
+      { helper: true, caller: 1, relation: "yield" },
+    ),
+  ],
+  snapshotRanges: [{ ...sample, span: 2 }],
+});
+assert.equal(dispatched[3].owner, dispatched[2]);
+assert.equal(dispatched[3].timingOwner, dispatched[1]);
+assert.deepEqual(intervals(dispatched[2], false).pause, [[10, 90]]);
+assert.deepEqual(intervals(dispatched[1], false).overhead, [[12, 14]]);
+assert.deepEqual(intervals(dispatched[1], false).active, [
+  [0, 5],
+  [10, 12],
+  [14, 90],
+  [95, 100],
+]);
